@@ -142,7 +142,14 @@ Validates contact links, media assets, and overall first-party runtime health.
 
 ---
 
-## 8. Common Maintenance Tasks
+## 8. Phase 4A Static QA Dashboard ([`src/agentic_qa/dashboard.py`](../src/agentic_qa/dashboard.py))
+
+- Aggregates `artifacts/phase2a/`, `artifacts/phase2b/`, `artifacts/phase3/benchmark_results.json`, and optional `--phase1-junit` XML into `dashboard_data.json` (retaining up to 30 historical run entries) and a zero-dependency `index.html` with interactive benchmark category filters.
+- [`.github/workflows/dashboard.yml`](../.github/workflows/dashboard.yml) builds the dashboard manually via `workflow_dispatch`, uploads `qa-dashboard-site`, and deploys to GitHub Pages when `deploy_pages: true` is selected (requires public repo or paid GitHub plan).
+
+---
+
+## 9. Common Maintenance Tasks
 
 - **If the business phone or WhatsApp number changes on the live site:**
   Update `EXPECTED_TEL_HREF` / `EXPECTED_WA_HREF` in `tests/test_links_and_assets.py` and `WHATSAPP_NUMBER` in `tests/test_enquiry_form.py`.

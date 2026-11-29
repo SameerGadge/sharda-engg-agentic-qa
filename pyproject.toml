@@ -25,6 +25,7 @@ agentic = [
 [project.scripts]
 agentic-qa = "agentic_qa.cli:main"
 agentic-benchmark = "agentic_qa.benchmark.runner:main"
+agentic-dashboard = "agentic_qa.dashboard:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,121 +1,178 @@
 # Sharda Engineering Works — Agentic QA Pipeline
 
-Automated QA test suite and CI pipeline for [https://sharda-engg.in](https://sharda-engg.in) (Sharda Engineering Works, Nagpur).
+Automated end-to-end QA system for [https://sharda-engg.in](https://sharda-engg.in) (Sharda Engineering Works, Nagpur).
 
-> **Current Status:** Phases 1 (Deterministic CI Gate), 2A (LangGraph QA Loop), 2B (Extensions), and 3 (Evaluation Benchmark & Bug Injection) are implemented. Phase 4 is planned in [`.agents/rules/project-context.md`](.agents/rules/project-context.md).
+It combines a **deterministic Playwright CI gate** (blocking, zero AI flakiness) with an **advisory LangGraph + Gemini AI QA layer** that explores the site, generates and runs new tests in a credential-free sandbox, scans accessibility, reviews screenshots visually, simulates customer journeys, repairs broken selectors, benchmarks itself against injected bugs, and builds a static HTML dashboard.
 
-## Repository Structure
+> **Safety first:** Everything runs read-only or against a local static mirror ([`fixtures/`](fixtures/)) so no live forms, databases, or WhatsApp messages are ever sent to the site owner.
+
+---
+
+## How the System Works (Big Picture)
+
+```text
+  Phase 1 (Blocking CI Gate)
+  └── tests/ ──► 13 deterministic Playwright tests (metadata, nav, 375px layout, form, links, assets)
+
+  Phase 2A (Advisory LangGraph Loop — against local fixtures/)
+  └── Explorer ──► Planner (Gemini) ──► Writer (Gemini) ──► Executor (Sandboxed) ──► Triager ──► Reporter
+
+  Phase 2B (Advisory Extensions — against local fixtures/)
+  ├── axe-core A11y Scanner (iframes: false)
+  ├── Multimodal Screenshot Reviewer (Desktop 1280px + Mobile 375px closed/open)
+  ├── Optional Persona Agents (Walk-in Customer + Industrial Project Buyer)
+  └── Selector-Drift Healer (verifies fix via pytest before creating patch / Draft PR)
+
+  Phase 3 (Evaluation Benchmark — against non-destructive copies of fixtures/)
+  └── 8 scenarios (baseline + 5 bugs + 2 selector drifts) ──► Detection, FP Rate, Healing, Tokens, Latency (+ Langfuse)
+
+  Phase 4A (Static Dashboard)
+  └── Reads Phase 1–3 outputs ──► Generates standalone index.html + dashboard_data.json
+```
+
+---
+
+## What Each Part Does & How It Works
+
+### 1. Deterministic CI Gate (`tests/`, `.github/workflows/ci.yml`)
+- **What it does:** Acts as the strict pass/fail gate on every push, pull request, and nightly schedule (`02:00 UTC`).
+- **How it does it:**
+  - Navigates with `wait_until="load"` (never `networkidle`, avoiding Google Maps / analytics stalls).
+  - [`tests/conftest.py`](tests/conftest.py) filters console, uncaught JS, and HTTP `>= 400` checks strictly to the first-party host (`sharda-engg.in` or `127.0.0.1`), ignoring third-party iframe/beacon noise.
+  - [`tests/test_metadata_and_nav.py`](tests/test_metadata_and_nav.py) checks `<title>`, `<meta name="description">`, `<link rel="canonical">`, all `#anchor` targets, mobile hamburger toggling (`aria-expanded`), and zero horizontal overflow at `375px`.
+  - [`tests/test_enquiry_form.py`](tests/test_enquiry_form.py) stubs `window.open` before page load via `add_init_script`, tests empty/whitespace validation on `#enquiry-form`, and asserts the exact `https://wa.me/918975590977?text=...` URL and message payload.
+  - [`tests/test_links_and_assets.py`](tests/test_links_and_assets.py) verifies `tel:` and `wa.me` attributes, scrolls lazy `<img>` tags into view to verify loading (`naturalWidth > 0`), and checks `<video>` + `poster` headers.
+  - Uploads Playwright traces and screenshots on failure (`test-results/`).
+
+### 2. Local Offline Mirror (`fixtures/`, `src/agentic_qa/server.py`)
+- **What it does:** Serves a complete local static snapshot of `https://sharda-engg.in` (`index.html`, `style.css`, `script.js`, and `images/`) on `http://127.0.0.1:<ephemeral-port>`.
+- **How it does it:** [`serve_fixtures()`](src/agentic_qa/server.py) starts a quiet `ThreadingHTTPServer` in a background thread for the duration of a run and shuts it down cleanly afterward. The Cloudflare-injected email-decode script tag was stripped from `fixtures/index.html` so local runs produce zero `404` errors.
+
+### 3. Advisory LangGraph Loop — Phase 2A (`src/agentic_qa/graph.py`)
+Runs `Explorer -> Planner -> Writer -> Executor -> Triager -> Reporter` via `agentic-qa`:
+1. **Explorer ([`nodes/explorer.py`](src/agentic_qa/nodes/explorer.py)):** Opens the site in headless Chromium (zero LLM cost) and extracts a structured `PageInventory` JSON (headings, nav links, anchors, forms, media, desktop/mobile viewport overflow, first-party errors).
+2. **Planner ([`nodes/planner.py`](src/agentic_qa/nodes/planner.py)):** Sends `PageInventory` + a summary of Phase 1 coverage to Gemini (`gemini-3.5-flash-lite`, free tier) to produce 4–6 complementary test cases (`test_plan.json` / `test_plan.md`).
+3. **Writer ([`nodes/writer.py`](src/agentic_qa/nodes/writer.py)):** Generates a standalone `pytest-playwright` file (`artifacts/phase2a/generated_tests/test_agentic_generated.py`), enforces `window.open` stubbing and Python `snake_case` assertions, and validates syntax with `ast.parse` (with 1 automatic repair pass if syntax fails).
+4. **Executor ([`nodes/executor.py`](src/agentic_qa/nodes/executor.py)):** Runs the LLM-generated test file inside a subprocess whose environment is scrubbed of `GITHUB_TOKEN`, `GH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `*_TOKEN`, parsing `junit.xml` into `execution.json`.
+5. **Triager ([`nodes/triager.py`](src/agentic_qa/nodes/triager.py)):** Classifies any failure as `real_bug`, `test_flaky_or_broken_script`, `selector_drift`, or `environment_or_third_party`. Deterministic Python guards ensure an issue is never recommended when tests pass or when only a generated script syntax mistake occurred.
+6. **Reporter ([`nodes/reporter.py`](src/agentic_qa/nodes/reporter.py)):** Writes `report.md`, `issue_draft.md`, and `summary.json`. In [`.github/workflows/agentic-qa.yml`](.github/workflows/agentic-qa.yml), GitHub Issue creation runs in a **separate job** (`issues: write`) that reads only artifacts and never executes generated code.
+
+### 4. Advisory Extensions — Phase 2B (`src/agentic_qa/phase2b_graph.py`)
+Runs via `agentic-qa --phase2b`:
+- **Accessibility Scanner ([`nodes/a11y.py`](src/agentic_qa/nodes/a11y.py)):** Injects `axe-core` with `options={"iframes": False}` (isolating the Google Maps iframe) and saves WCAG violation reports (`a11y_report.md`).
+- **Multimodal Screenshot Reviewer ([`nodes/visual_reviewer.py`](src/agentic_qa/nodes/visual_reviewer.py)):** Captures `desktop_1280.png`, `mobile_375_closed.png`, and `mobile_375_menu_open.png`, then sends the images to Gemini for layout/contrast/clipping inspection (`visual_review.md`).
+- **Optional Persona Agents ([`nodes/personas.py`](src/agentic_qa/nodes/personas.py)):** Enabled with `--with-personas`. Simulates a mobile walk-in two-wheeler repair customer (`375x812`) and a desktop OEM project buyer (`1280x800`) with `window.open` stubbed, scoring UX clarity (`personas_report.md`).
+- **Selector-Drift Healer ([`nodes/healer.py`](src/agentic_qa/nodes/healer.py)):** Given `--heal-file` (or detected `selector_drift`), inspects the failing test + live DOM, identifies `old_selector -> new_selector`, applies a targeted replacement (falling back to full code only if needed), **verifies the candidate passes in the sandboxed `pytest` runner**, and emits `heal.patch` (plus an optional Draft PR with `--create-draft-pr`).
+
+### 5. Bug-Injection Evaluation Benchmark — Phase 3 (`src/agentic_qa/benchmark/`)
+- **What it does:** Tests the QA pipeline itself against 8 isolated temporary copies of `fixtures/` (`fixtures/` is never modified):
+  - `baseline` (zero-bug control)
+  - 5 injected bugs: `broken_anchor`, `wrong_whatsapp_number`, `removed_required_check`, `missing_alt_text`, `broken_image_path`
+  - 2 selector-drift mutations: `selector_drift_form_id` (`#enquiry-form` -> `#quote-enquiry-form`) and `selector_drift_nav_toggle` (`button.nav-toggle` -> `button.mobile-menu-btn`)
+- **Latest measured run (`gemini-3.5-flash-lite`):**
+  - Combined bug detection rate: **100.0%** (Phase 1: `80.0%` + `axe-core` caught `missing_alt_text`)
+  - False-positive rate on `baseline`: **0.0%** (Phase 1 and Agentic)
+  - Selector-drift healing accuracy: **100.0%** (`2/2` verified passing)
+  - Token usage & cost: `100,987` tokens (`$0.00` on Google AI Studio free tier; `$0.014966` estimated paid equivalent), `362.66s` total
+- **Langfuse Observability ([`observability.py`](src/agentic_qa/observability.py)):** Emits OpenTelemetry spans and scores (`combined_detected`, `latency_seconds`, `heal_verified_passing`) when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set, and cleanly no-ops otherwise.
+
+### 6. Static QA Dashboard — Phase 4A (`src/agentic_qa/dashboard.py`)
+- **What it does:** Combines Phase 1 JUnit XML, Phase 2A, Phase 2B, and Phase 3 JSON artifacts into a standalone, responsive `index.html` + `dashboard_data.json` (retaining up to 30 historical runs) with interactive scenario category filters and zero external CDN dependencies.
+- **CI Workflow ([`.github/workflows/dashboard.yml`](.github/workflows/dashboard.yml)):** Manual `workflow_dispatch` job that builds and uploads `qa-dashboard-site` (and deploys to GitHub Pages when `deploy_pages: true` is set on a public repo or paid plan).
+
+---
+
+## Project Layout
 
 ```text
 .
-├── .agents/
-│   └── rules/
-│       └── project-context.md       # Architecture, phases, and project guardrails
-├── .github/
-│   └── workflows/
-│       └── ci.yml                   # Deterministic GitHub Actions CI gate
+├── .agents/rules/project-context.md   # Architecture, phases, and safety guardrails
+├── .github/workflows/
+│   ├── ci.yml                         # Phase 1 blocking CI gate (live site, read-only)
+│   ├── agentic-qa.yml                 # Phase 2A/2B advisory workflow (sandboxed + issue job)
+│   └── dashboard.yml                  # Phase 4A static dashboard builder & Pages deploy
 ├── docs/
-│   └── maintenance.md               # Detailed guide to files, tests, and maintenance
-├── fixtures/                        # Local static snapshot of sharda-engg.in for offline QA
-├── tests/
-│   ├── conftest.py                  # Shared fixtures & first-party error diagnostics
-│   ├── test_enquiry_form.py         # Form validation & WhatsApp URL/message tests
-│   ├── test_links_and_assets.py     # tel:/wa.me links, media loading & console/network checks
-│   └── test_metadata_and_nav.py     # Metadata, #anchor resolution & 375px mobile layout tests
-├── .gitignore
+│   └── maintenance.md                 # Module-by-module maintenance reference
+├── fixtures/                          # Local static mirror of sharda-engg.in
+├── src/agentic_qa/
+│   ├── benchmark/                     # Phase 3 mutations & benchmark runner
+│   ├── nodes/                         # Explorer, Planner, Writer, Executor, Triager,
+│   │                                  # Reporter, A11y, Visual Reviewer, Personas, Healer
+│   ├── cli.py                         # `agentic-qa` CLI entrypoint
+│   ├── dashboard.py                   # `agentic-dashboard` static generator
+│   ├── graph.py / phase2b_graph.py    # LangGraph state machines
+│   ├── llm.py                         # Gemini API client config
+│   ├── models.py                      # Pydantic schemas & QAState
+│   ├── observability.py               # Token/cost tracker & Langfuse tracing
+│   ├── server.py                      # Local ephemeral static HTTP server
+│   └── utils.py                       # First-party origin helper
+├── tests/                             # Phase 1 deterministic Playwright suite
+├── tests_agentic/                     # Unit & integration tests for Phases 2A–4A
+├── .env.example
 └── pyproject.toml
 ```
 
-## Quickstart
+---
 
-### Prerequisites
-- Python `>= 3.11`
-- [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`
+## Setup & Commands
 
-### Local Setup
+### 1. Install
+Requires Python `>= 3.11` and [`uv`](https://docs.astral.sh/uv/) (or `pip`):
 
 ```bash
 uv venv --python 3.12
 source .venv/bin/activate
+
+# Phase 1 only:
 uv pip install -e .
+playwright install chromium
+
+# Full suite (Phases 1–4A):
+uv pip install -e ".[agentic]"
 playwright install chromium
 ```
 
-### Running the Test Suite
-
-Run against the local static mirror in `fixtures/` (zero traffic to the live site):
+Configure API keys (free Google AI Studio key; optional Langfuse Cloud Hobby keys):
 
 ```bash
+cp .env.example .env
+# Edit .env and set GEMINI_API_KEY=... (and GEMINI_MODEL=gemini-3.5-flash-lite)
+```
+
+### 2. Run Each Phase Locally
+
+```bash
+# Phase 1 against local fixtures/ (zero traffic to live site):
 python3 -m http.server 8000 --bind 127.0.0.1 --directory fixtures &
 pytest -v --base-url http://127.0.0.1:8000
-```
 
-Run against the live production site (default `base_url` configured in `pyproject.toml`, strictly read-only):
-
-```bash
+# Phase 1 against live site (strictly read-only; window.open stubbed):
 pytest -v
-```
 
-Inspect Playwright traces after a failure:
-
-```bash
-playwright show-trace test-results/<test-folder>/trace.zip
-```
-
-## CI/CD Gate
-
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs the deterministic Playwright suite on:
-- `push` to `main` or `master`
-- `pull_request`
-- Nightly `schedule` (`0 2 * * *` UTC)
-- Manual `workflow_dispatch`
-
-On any test failure, Playwright traces and screenshots in `test-results/` are uploaded as the `playwright-failure-artifacts` artifact (retained for 14 days).
-
-## Phase 2A — Advisory LangGraph Pipeline
-
-Phase 2A runs `Explorer -> Planner -> Writer -> Executor -> Triager -> Reporter` against the local `fixtures/` mirror using Google AI Studio's free-tier Gemini API (`gemini-3.5-flash-lite`).
-
-```bash
-uv pip install -e ".[agentic]"
-cp .env.example .env  # set GEMINI_API_KEY
-agentic-qa            # serves fixtures/ locally and writes outputs to artifacts/phase2a/
-```
-
-Run only the deterministic Explorer (no API key required):
-
-```bash
+# Phase 2A Explorer only (no API key needed):
 agentic-qa --explore-only
-```
 
-Run Phase 2A + Phase 2B unit & fixture integration tests:
+# Phase 2A full loop against local fixtures/:
+agentic-qa
 
-```bash
+# Phase 2B extensions (a11y + visual review + optional personas) against local fixtures/:
+agentic-qa --phase2b --with-personas
+
+# Phase 3 bug-injection benchmark (full Gemini + Healer):
+agentic-benchmark --model gemini-3.5-flash-lite
+# Or fast deterministic + axe-core only (no LLM calls):
+agentic-benchmark --skip-agentic
+
+# Phase 4A static dashboard:
+agentic-dashboard --artifacts-dir artifacts --output-dir artifacts/dashboard
+python3 -m http.server 8000 --bind 127.0.0.1 --directory artifacts/dashboard
+
+# Unit & integration tests for Phases 2A–4A:
 pytest -v tests_agentic --noconftest -o addopts=""
 ```
 
-## Phase 2B — Advisory Extensions
+---
 
-Run `axe-core` accessibility scan (`iframes: false`), multimodal Gemini screenshot review, optional persona agents, and selector-drift healer against `fixtures/`:
+## Detailed Maintenance Reference
 
-```bash
-agentic-qa --phase2b --with-personas
-# Optional: heal a broken selector test file and generate a verified patch
-agentic-qa --phase2b --heal-file path/to/failing_test.py
-```
-
-## Phase 3 — Evaluation Benchmark & Bug Injection
-
-Runs an 8-scenario benchmark (`baseline` + 5 injected bugs + 2 selector-drift mutations) against non-destructive temporary copies of `fixtures/` served locally via Python's `http.server`, reporting detection rate, false-positive rate, healing accuracy, token cost, and latency (with optional Langfuse tracing):
-
-```bash
-agentic-benchmark --model gemini-3.5-flash-lite
-# Fast deterministic + axe-core check without LLM calls:
-agentic-benchmark --skip-agentic
-```
-
-Outputs are written to `artifacts/phase3/benchmark_report.md` and `artifacts/phase3/benchmark_results.json`.
-
-## Documentation
-
-See [`docs/maintenance.md`](docs/maintenance.md) for a complete module-by-module reference, selector contracts, third-party noise isolation details, and common maintenance tasks.
+See [`docs/maintenance.md`](docs/maintenance.md) for selector contracts, troubleshooting, and per-module maintenance instructions.

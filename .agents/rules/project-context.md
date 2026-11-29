@@ -14,7 +14,7 @@ Primary language: **Python**. Budget: **$0** (open-source + free tiers only: Git
 - **Phase 2A (Core LangGraph Loop — Advisory):** `Explorer -> Planner -> Writer -> Executor -> Triager -> Reporter` (produces plan, generated tests, results, triage report, and GitHub issue).
 - **Phase 2B (Extensions — Advisory):** `Healer` (draft PRs for selector drift), multimodal screenshot reviewer, `axe-core` accessibility scan (`options={"iframes": False}`), optional persona agents.
 - **Phase 3 (Evaluation Benchmark):** Save a local static snapshot of the live site into `fixtures/`, serve via `python -m http.server`, and run a bug-injection benchmark (zero-bug baseline + broken anchor, wrong WhatsApp number, removed required-field check, missing alt text, broken image path + 1–2 selector-drift mutations). Measure detection rate, false-positive rate, healing accuracy, cost, and latency. Trace with Langfuse.
-- **Phase 4 (Optional):** Static dashboard on GitHub Pages + Telegram/Slack failure alerts.
+- **Phase 4 (Optional):** Static dashboard on GitHub Pages (4A implemented) + Telegram/Slack failure alerts (4B pending).
 
 ## Strict Constraints & Guardrails
 1. **Deterministic CI only:** Phase 1 is the only blocking CI gate. LLM layers are advisory.
