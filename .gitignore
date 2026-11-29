@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# Playwright / test outputs
+test-results/
+playwright-report/
+blob-report/
+
+# Environment & OS
+.env
+.env.*
+!.env.example
+.DS_Store

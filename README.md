@@ -1,0 +1,75 @@
+# Sharda Engineering Works — Agentic QA Pipeline
+
+Automated QA test suite and CI pipeline for [https://sharda-engg.in](https://sharda-engg.in) (Sharda Engineering Works, Nagpur).
+
+> **Current Status:** Phase 1 (Deterministic Playwright CI Gate) is implemented and verified. Phases 2–4 are planned in [`.agents/rules/project-context.md`](.agents/rules/project-context.md).
+
+## Repository Structure
+
+```text
+.
+├── .agents/
+│   └── rules/
+│       └── project-context.md       # Architecture, phases, and project guardrails
+├── .github/
+│   └── workflows/
+│       └── ci.yml                   # Deterministic GitHub Actions CI gate
+├── docs/
+│   └── maintenance.md               # Detailed guide to files, tests, and maintenance
+├── tests/
+│   ├── conftest.py                  # Shared fixtures & first-party error diagnostics
+│   ├── test_enquiry_form.py         # Form validation & WhatsApp URL/message tests
+│   ├── test_links_and_assets.py     # tel:/wa.me links, media loading & console/network checks
+│   └── test_metadata_and_nav.py     # Metadata, #anchor resolution & 375px mobile layout tests
+├── .gitignore
+└── pyproject.toml
+```
+
+## Quickstart
+
+### Prerequisites
+- Python `>= 3.11`
+- [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`
+
+### Local Setup
+
+```bash
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -e .
+playwright install chromium
+```
+
+### Running the Test Suite
+
+Run against the live production site (default `base_url` configured in `pyproject.toml`):
+
+```bash
+pytest -v
+```
+
+Run against an alternate target (for example, a local static server):
+
+```bash
+pytest -v --base-url http://localhost:8000
+```
+
+Inspect Playwright traces after a failure:
+
+```bash
+playwright show-trace test-results/<test-folder>/trace.zip
+```
+
+## CI/CD Gate
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs the deterministic Playwright suite on:
+- `push` to `main` or `master`
+- `pull_request`
+- Nightly `schedule` (`0 2 * * *` UTC)
+- Manual `workflow_dispatch`
+
+On any test failure, Playwright traces and screenshots in `test-results/` are uploaded as the `playwright-failure-artifacts` artifact (retained for 14 days).
+
+## Documentation
+
+See [`docs/maintenance.md`](docs/maintenance.md) for a complete module-by-module reference, selector contracts, third-party noise isolation details, and common maintenance tasks.

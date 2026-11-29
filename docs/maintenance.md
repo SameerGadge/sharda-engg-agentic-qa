@@ -1,0 +1,116 @@
+# Phase 1 Maintenance & Reference Guide
+
+This document describes every file, fixture, selector contract, and CI configuration implemented in Phase 1 so the suite can be updated safely as [https://sharda-engg.in](https://sharda-engg.in) evolves.
+
+---
+
+## 1. Packaging & Configuration
+
+### [`pyproject.toml`](../pyproject.toml)
+- **Dependencies:** `pytest>=8.0.0`, `pytest-playwright>=0.6.2`.
+- **`[tool.pytest.ini_options]`:**
+  - `testpaths = ["tests"]`: restricts test discovery to `tests/`.
+  - `pythonpath = ["."]`: allows `from tests.conftest import ...` regardless of whether `pytest` is invoked directly or via `python -m pytest`.
+  - `base_url = "https://sharda-engg.in"`: default target URL; can be overridden via CLI (`pytest --base-url http://localhost:8000`).
+  - `addopts = "--tracing retain-on-failure --screenshot only-on-failure --output test-results"`: captures failure traces and screenshots without bloating passing runs.
+
+### [`.gitignore`](../.gitignore)
+Excludes Python virtual environments (`.venv/`, `venv/`), bytecode/build artifacts (`__pycache__/`, `*.egg-info/`, `.pytest_cache/`), Playwright failure artifacts (`test-results/`, `playwright-report/`, `blob-report/`), environment files (`.env`, `.env.*` except `.env.example`), and macOS `.DS_Store` files.
+
+---
+
+## 2. Fixtures & First-Party Diagnostics ([`tests/conftest.py`](../tests/conftest.py))
+
+The target site embeds third-party resources (Google Maps iframe, Cloudflare email decode script, Cloudflare RUM beacon). To prevent third-party flakiness from failing deterministic CI:
+
+- **`is_first_party_url(url, base_url)`**
+  - Compares `urlparse(url).hostname` to `urlparse(base_url).hostname`.
+  - Returns `False` for `data:`, `blob:`, `about:`, and external domains.
+- **`FirstPartyDiagnostics`**
+  - Attaches listeners to `console`, `pageerror`, `requestfailed`, and `response`.
+  - **`_on_console`**: records `error`-level messages originating from the first-party host (or without a source URL when not referencing `google.com`, `gstatic.com`, `googleapis.com`, or `cloudflare`).
+  - **`_on_page_error`**: records any uncaught JavaScript exception in the page.
+  - **`_on_request_failed`**: records failed requests on the first-party host, ignoring `ERR_ABORTED` from navigation/teardown.
+  - **`_on_response`**: records first-party responses with HTTP status `>= 400`.
+  - **`assert_clean()`**: fails the test if any of the four lists are non-empty.
+- **`diagnostics` & `home_page` fixtures**
+  - `home_page` navigates to `base_url` with `wait_until="load"` and explicitly avoids `wait_until="networkidle"` (which stalls or flakes on Google Maps tiles and analytics beacons).
+
+---
+
+## 3. Test Suite Reference
+
+### [`tests/test_metadata_and_nav.py`](../tests/test_metadata_and_nav.py)
+Validates SEO tags, navigation structure, internal anchor targets, and responsive mobile layout.
+
+| Component / Test | What it verifies | Maintenance trigger |
+| --- | --- | --- |
+| `EXPECTED_TITLE`, `EXPECTED_CANONICAL` | Exact `<title>` and `<link rel="canonical">` (`https://sharda-engg.in/`) | Title or canonical domain changes |
+| `EXPECTED_NAV_ANCHORS` | Exact `(label, href)` pairs in `#site-nav a` (`Services`, `Auto repair`, `How we work`, `About`, `Gallery`, `Get a quote`) | Header nav items renamed, added, or reordered |
+| `test_title_meta_description_and_canonical` | Title, single `<meta name="description">` containing `"Sharda Engineering Works"` and `"Nagpur"` (`len > 50`), and canonical href | Metadata copy updates |
+| `test_header_nav_and_all_hash_anchors_resolve` | Exact `#site-nav` links, every `a[href^="#"]` resolves to exactly 1 element with matching `id`, and clicking each header link lands on a visible section | Sections added/removed or IDs changed |
+| `test_mobile_menu_toggle_and_no_overflow_at_375px` | At `375x812`, `button.nav-toggle` toggles `aria-expanded` (`false`/`true`) and `#site-nav.open` visibility; clicking a nav link closes the menu; `document.documentElement.scrollWidth <= clientWidth` both closed and open | Mobile breakpoint (`820px` in `style.css`) or nav JS/CSS changes |
+
+---
+
+### [`tests/test_enquiry_form.py`](../tests/test_enquiry_form.py)
+Validates `#enquiry-form` (`novalidate` JS-only validation) and the generated WhatsApp deep link without opening external WhatsApp tabs.
+
+| Component / Test | What it verifies | Maintenance trigger |
+| --- | --- | --- |
+| `WHATSAPP_NUMBER` | Target WhatsApp number (`"918975590977"`) matching `WHATSAPP_NUMBER` in `script.js` | Business WhatsApp number changes |
+| `_stub_window_open(page)` | Uses `page.add_init_script` (top-level JS statements, not an arrow wrapper) to record `window.open(url, target, features)` calls in `window.__openedWindows` | `script.js` switches from `window.open` to `location.href` |
+| `_get_opened_windows(page)` | Asserts `window.__openedWindows` is an array so a missing stub fails loudly instead of silently returning `[]` | — |
+| `test_enquiry_form_rejects_empty_and_whitespace_inputs` | 6 parametrized cases (empty and whitespace-only `name`/`phone`) assert `#form-error` is visible with `role="alert"` and text `"Please enter your name and phone number."`, and `window.open` is never called | Error text or validation rules in `script.js` change |
+| `test_enquiry_form_builds_exact_whatsapp_url_and_message` | 2 parametrized cases verify prior error clears on valid submit, `name`/`phone` are trimmed, empty `details` defaults to `"-"`, `target == "_blank"`, `features == "noopener"`, and URL matches `https://wa.me/918975590977?text=` with exact `encodeURIComponent` encoding (`quote(msg, safe="-_.!~*'()")`) | Form field names, select options, or message template in `script.js` change |
+
+Expected WhatsApp message template verified by the test:
+```text
+Enquiry from website
+Name: <trimmed name>
+Phone: <trimmed phone>
+Work type: <selected type>
+Process: <selected service>
+Details: <details or '-'>
+```
+
+---
+
+### [`tests/test_links_and_assets.py`](../tests/test_links_and_assets.py)
+Validates contact links, media assets, and overall first-party runtime health.
+
+| Component / Test | What it verifies | Maintenance trigger |
+| --- | --- | --- |
+| `EXPECTED_TEL_HREF`, `EXPECTED_WA_HREF` | `tel:+918975595466` and `https://wa.me/918975590977` | Phone or WhatsApp numbers change |
+| `test_tel_and_whatsapp_links_are_correct` | At least 2 `a[href^="tel:"]` links match `EXPECTED_TEL_HREF`; at least 2 `a[href*="wa.me"]` links match `EXPECTED_WA_HREF`, `target="_blank"`, and `noopener` in `rel` | Contact CTAs added/removed or numbers changed |
+| `test_first_party_assets_and_zero_first_party_errors` | Scrolls every `<img>` into view (triggering `loading="lazy"` gallery images) and asserts `complete === True`, `naturalWidth > 0`, and first-party origin; checks `<video>` `src` (`HEAD` 200, `video/*`) and `poster` (`GET` 200, `image/*`); calls `diagnostics.assert_clean()` | Gallery media converted to external CDN or video `preload` strategy changed |
+
+---
+
+## 4. CI Workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml))
+
+- **Workflow name:** `Phase 1 Deterministic QA`
+- **Triggers:**
+  - `push` to `main` or `master`
+  - `pull_request`
+  - `schedule`: `0 2 * * *` (daily at 02:00 UTC)
+  - `workflow_dispatch` (manual run from GitHub Actions UI)
+- **Permissions:** `contents: read` (least privilege).
+- **Steps:**
+  1. Checkout via `actions/checkout@v4`
+  2. Set up Python `3.12` via `actions/setup-python@v5`
+  3. Install package dependencies (`pip install -e .`)
+  4. Install Chromium and OS dependencies (`playwright install --with-deps chromium`)
+  5. Run `pytest -v --base-url https://sharda-engg.in`
+  6. On `failure()`, upload `test-results/` as `playwright-failure-artifacts` (`retention-days: 14`).
+
+---
+
+## 5. Common Maintenance Tasks
+
+- **If the business phone or WhatsApp number changes on the live site:**
+  Update `EXPECTED_TEL_HREF` / `EXPECTED_WA_HREF` in `tests/test_links_and_assets.py` and `WHATSAPP_NUMBER` in `tests/test_enquiry_form.py`.
+- **If a new section or header link is added:**
+  Update `EXPECTED_NAV_ANCHORS` in `tests/test_metadata_and_nav.py` and ensure the target section has a matching `id`.
+- **If CI fails on GitHub Actions:**
+  Download the `playwright-failure-artifacts` zip from the failed workflow run and open the `.zip` trace file with `playwright show-trace <path/to/trace.zip>` to inspect DOM snapshots, console logs, and network requests at the exact point of failure.
