@@ -2,7 +2,7 @@
 
 Automated QA test suite and CI pipeline for [https://sharda-engg.in](https://sharda-engg.in) (Sharda Engineering Works, Nagpur).
 
-> **Current Status:** Phase 1 (Deterministic Playwright CI Gate) is implemented and verified. Phases 2–4 are planned in [`.agents/rules/project-context.md`](.agents/rules/project-context.md).
+> **Current Status:** Phase 1 (Deterministic Playwright CI Gate) and Phase 2A (Advisory LangGraph QA Loop) are implemented. Phases 2B–4 are planned in [`.agents/rules/project-context.md`](.agents/rules/project-context.md).
 
 ## Repository Structure
 
@@ -71,6 +71,28 @@ playwright show-trace test-results/<test-folder>/trace.zip
 - Manual `workflow_dispatch`
 
 On any test failure, Playwright traces and screenshots in `test-results/` are uploaded as the `playwright-failure-artifacts` artifact (retained for 14 days).
+
+## Phase 2A — Advisory LangGraph Pipeline
+
+Phase 2A runs `Explorer -> Planner -> Writer -> Executor -> Triager -> Reporter` against the local `fixtures/` mirror using Google AI Studio's free-tier Gemini API (`gemini-3.5-flash-lite`).
+
+```bash
+uv pip install -e ".[agentic]"
+cp .env.example .env  # set GEMINI_API_KEY
+agentic-qa            # serves fixtures/ locally and writes outputs to artifacts/phase2a/
+```
+
+Run only the deterministic Explorer (no API key required):
+
+```bash
+agentic-qa --explore-only
+```
+
+Run Phase 2A unit & fixture integration tests:
+
+```bash
+pytest -v tests_agentic --noconftest -o addopts=""
+```
 
 ## Documentation
 

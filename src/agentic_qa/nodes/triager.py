@@ -1,0 +1,41 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from agentic_qa.llm import build_gemini_llm
+from agentic_qa.models import QAState, TriageReport
+
+TRIAGER_SYSTEM_PROMPT = """You are a senior QA Triage Engineer analyzing advisory Playwright test execution results.
+
+Rules:
+- Classify each failure accurately into one of:
+  - `real_bug`: verified defect in the target site's HTML/CSS/JS/assets.
+  - `test_flaky_or_broken_script`: mistake in the LLM-generated test code (wrong assertion, missing wait, wrong selector assumption).
+  - `selector_drift`: selector no longer matches an existing site element.
+  - `environment_or_third_party`: transient network/browser/third-party noise.
+- If all tests passed (failed == 0 and errors == 0 and exit_code == 0), set `overall_status = "healthy"`, `findings = []`, `should_open_issue = False`, and provide a concise summary.
+- Only set `should_open_issue = True` when there is at least one `real_bug` or `selector_drift` (or persistent `test_generation_error`).
+- Do NOT fabricate failures or unverified file paths."""
+
+
+def triager_node(state: QAState) -> QAState:
+    """LangGraph Triager node: analyzes ExecutionResult and produces TriageReport."""
+    llm = build_gemini_llm(model_name=state.get("model_name"))
+    structured_llm = llm.with_structured_output(TriageReport)
+
+    prompt = (
+        f"{TRIAGER_SYSTEM_PROMPT}\n\n"
+        f"TestPlan:\n```json\n{json.dumps(state['plan'], indent=2)}\n```\n\n"
+        f"ExecutionResult:\n```json\n{json.dumps(state['execution'], indent=2)}\n```\n\n"
+        f"Generated Test Code:\n```python\n{state['generated_test_code']}\n```"
+    )
+    report: TriageReport = structured_llm.invoke(prompt)
+    report_dict = report.model_dump()
+
+    out_dir = Path(state["output_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "triage.json").write_text(
+        json.dumps(report_dict, indent=2), encoding="utf-8"
+    )
+    return {"triage": report_dict}
