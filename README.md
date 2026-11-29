@@ -2,7 +2,7 @@
 
 Automated QA test suite and CI pipeline for [https://sharda-engg.in](https://sharda-engg.in) (Sharda Engineering Works, Nagpur).
 
-> **Current Status:** Phase 1 (Deterministic Playwright CI Gate) and Phase 2A (Advisory LangGraph QA Loop) are implemented. Phases 2B–4 are planned in [`.agents/rules/project-context.md`](.agents/rules/project-context.md).
+> **Current Status:** Phase 1 (Deterministic Playwright CI Gate), Phase 2A (Advisory LangGraph QA Loop), and Phase 2B (Advisory Extensions: `axe-core`, multimodal screenshot reviewer, persona agents, and selector-drift healer) are implemented. Phases 3–4 are planned in [`.agents/rules/project-context.md`](.agents/rules/project-context.md).
 
 ## Repository Structure
 
@@ -88,10 +88,20 @@ Run only the deterministic Explorer (no API key required):
 agentic-qa --explore-only
 ```
 
-Run Phase 2A unit & fixture integration tests:
+Run Phase 2A + Phase 2B unit & fixture integration tests:
 
 ```bash
 pytest -v tests_agentic --noconftest -o addopts=""
+```
+
+## Phase 2B — Advisory Extensions
+
+Run `axe-core` accessibility scan (`iframes: false`), multimodal Gemini screenshot review, optional persona agents, and selector-drift healer against `fixtures/`:
+
+```bash
+agentic-qa --phase2b --with-personas
+# Optional: heal a broken selector test file and generate a verified patch
+agentic-qa --phase2b --heal-file path/to/failing_test.py
 ```
 
 ## Documentation

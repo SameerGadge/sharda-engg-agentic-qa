@@ -7,6 +7,11 @@ on:
         description: "Gemini model name"
         required: false
         default: "gemini-3.5-flash-lite"
+      run_phase2b:
+        description: "Also run Phase 2B extensions (a11y, visual review, personas)"
+        type: boolean
+        required: false
+        default: true
 
 jobs:
   # Job 1: Runs Explorer -> Planner -> Writer -> Executor -> Triager -> Reporter
@@ -45,12 +50,24 @@ jobs:
             --output-dir artifacts/phase2a \
             --model "${{ github.event.inputs.model || 'gemini-3.5-flash-lite' }}"
 
-      - name: Upload Phase 2A artifacts
+      - name: Run Phase 2B Extensions against local fixtures
+        if: ${{ inputs.run_phase2b }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          agentic-qa \
+            --phase2b \
+            --with-personas \
+            --fixtures fixtures \
+            --output-dir artifacts/phase2b \
+            --model "${{ github.event.inputs.model || 'gemini-3.5-flash-lite' }}"
+
+      - name: Upload Phase 2 artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: phase2a-advisory-artifacts
-          path: artifacts/phase2a/
+          path: artifacts/
           if-no-files-found: warn
           retention-days: 14
 
@@ -66,11 +83,11 @@ jobs:
       issues: write
 
     steps:
-      - name: Download Phase 2A artifacts
+      - name: Download Phase 2 artifacts
         uses: actions/download-artifact@v4
         with:
           name: phase2a-advisory-artifacts
-          path: artifacts/phase2a
+          path: artifacts
 
       - name: Open GitHub issue when triage recommends it
         env:

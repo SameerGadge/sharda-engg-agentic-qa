@@ -119,7 +119,22 @@ Validates contact links, media assets, and overall first-party runtime health.
 
 ---
 
-## 6. Common Maintenance Tasks
+## 6. Phase 2A & 2B Advisory Pipeline ([`src/agentic_qa/`](../src/agentic_qa/))
+
+- **CLI ([`cli.py`](../src/agentic_qa/cli.py)):** `agentic-qa` defaults to serving `fixtures/` locally on `127.0.0.1` and rejects non-local `--base-url` targets unless `--allow-live-readonly` is passed.
+- **Phase 2A ([`graph.py`](../src/agentic_qa/graph.py)):** `explorer -> planner -> writer -> executor -> triager -> reporter` writes outputs to `artifacts/phase2a/`.
+  - `executor.py` executes generated tests in a credential-scrubbed subprocess (`build_sandboxed_env` strips `GITHUB_TOKEN`, `GH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `*_TOKEN`).
+  - `triager.py` deterministically prevents opening issues unless `real_bug` or `selector_drift` (or `test_generation_error`) is found.
+- **Phase 2B ([`phase2b_graph.py`](../src/agentic_qa/phase2b_graph.py)):** `a11y -> visual_reviewer -> (optional personas) -> healer -> phase2b_reporter` writes outputs to `artifacts/phase2b/`.
+  - `a11y.py` runs `axe-core` with `options={"iframes": False}` to exclude the Google Maps iframe.
+  - `visual_reviewer.py` sends desktop (`1280x800`), mobile closed (`375x812`), and mobile open nav screenshots to Gemini (`gemini-3.5-flash-lite`).
+  - `personas.py` (`--with-personas`) simulates walk-in and industrial buyer journeys with `window.open` stubbed.
+  - `healer.py` (`--heal-file`) verifies candidate patches via `run_sandboxed_pytest` before emitting `heal.patch` (and opens a Draft PR only with `--create-draft-pr`).
+- **Advisory CI ([`.github/workflows/agentic-qa.yml`](../.github/workflows/agentic-qa.yml)):** Separates `agentic-generate-and-run` (`contents: read`) from `report-advisory-issue` (`issues: write`, reads only `artifacts/phase2a/summary.json` and `issue_draft.md`).
+
+---
+
+## 7. Common Maintenance Tasks
 
 - **If the business phone or WhatsApp number changes on the live site:**
   Update `EXPECTED_TEL_HREF` / `EXPECTED_WA_HREF` in `tests/test_links_and_assets.py` and `WHATSAPP_NUMBER` in `tests/test_enquiry_form.py`.

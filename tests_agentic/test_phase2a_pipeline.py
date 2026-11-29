@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from agentic_qa import cli
@@ -10,7 +11,45 @@ from agentic_qa.graph import build_phase2a_graph
 from agentic_qa.nodes.executor import build_sandboxed_env, run_sandboxed_pytest
 from agentic_qa.nodes.explorer import explore_site
 from agentic_qa.nodes.reporter import reporter_node
+from agentic_qa.nodes.triager import triager_node
 from agentic_qa.server import serve_fixtures
+from agentic_qa.utils import is_first_party_url
+
+
+def test_is_first_party_url() -> None:
+    assert is_first_party_url("http://127.0.0.1:8000/script.js", "http://127.0.0.1:8000") is True
+    assert is_first_party_url("http://localhost:8000/style.css", "http://localhost:8000") is True
+    assert is_first_party_url("https://maps.google.com/", "https://sharda-engg.in") is False
+    assert is_first_party_url("data:image/png;base64,abc", "http://127.0.0.1:8000") is False
+
+
+def test_triager_prevents_issue_for_script_errors(tmp_path: Path) -> None:
+    fake_report = qa_models.TriageReport(
+        overall_status="issues_found",
+        summary="Generated script used wrong method.",
+        findings=[
+            qa_models.TriagedFinding(
+                test_name="test_advisory_example",
+                classification="test_flaky_or_broken_script",
+                severity="medium",
+                root_cause="Wrong assertion syntax",
+                suggested_fix="Use snake_case",
+            )
+        ],
+        should_open_issue=True,
+    )
+    fake_structured = SimpleNamespace(invoke=lambda _prompt: fake_report)
+    fake_llm = SimpleNamespace(with_structured_output=lambda _cls: fake_structured)
+    with patch("agentic_qa.nodes.triager.build_gemini_llm", return_value=fake_llm):
+        out = triager_node(
+            {
+                "output_dir": str(tmp_path),
+                "plan": {"target_url": "http://127.0.0.1:8000", "summary": "s", "cases": []},
+                "execution": {"exit_code": 1, "failed": 1, "errors": 0},
+                "generated_test_code": "def test_x(): pass",
+            }
+        )
+    assert out["triage"]["should_open_issue"] is False
 
 
 def test_sandboxed_env_strips_tokens_and_keys() -> None:

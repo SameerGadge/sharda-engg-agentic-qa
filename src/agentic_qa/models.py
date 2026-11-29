@@ -122,14 +122,86 @@ class TriageReport(BaseModel):
     recommended_issue_body: str = ""
 
 
+class A11yViolation(BaseModel):
+    id: str
+    impact: str | None = None
+    description: str
+    help: str
+    help_url: str
+    nodes_count: int
+    targets: list[str] = Field(default_factory=list)
+
+
+class A11yReport(BaseModel):
+    url: str
+    violations_count: int
+    passes_count: int
+    violations: list[A11yViolation] = Field(default_factory=list)
+
+
+class VisualFinding(BaseModel):
+    viewport: Literal["desktop_1280", "mobile_375_closed", "mobile_375_menu_open", "overall"]
+    area: str
+    severity: Literal["high", "medium", "low"]
+    observation: str
+    recommendation: str
+
+
+class VisualReviewReport(BaseModel):
+    overall_status: Literal["pass", "warnings", "issues_found"]
+    summary: str
+    screenshots: list[str] = Field(default_factory=list)
+    findings: list[VisualFinding] = Field(default_factory=list)
+
+
+class PersonaResult(BaseModel):
+    persona_id: str
+    persona_name: str
+    viewport: str
+    goal_completed: bool
+    clarity_score: int = Field(ge=1, le=5)
+    friction_points: list[str] = Field(default_factory=list)
+    positive_observations: list[str] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
+    console_errors: list[str] = Field(default_factory=list)
+
+
+class PersonasReport(BaseModel):
+    summary: str
+    results: list[PersonaResult] = Field(default_factory=list)
+
+
+class HealProposal(BaseModel):
+    old_selector: str
+    new_selector: str
+    rationale: str
+    updated_code: str
+
+
+class HealResult(BaseModel):
+    attempted: bool
+    healed: bool
+    verified_passing: bool
+    target_file: str
+    old_selector: str | None = None
+    new_selector: str | None = None
+    rationale: str = ""
+    patch_path: str | None = None
+    pr_body_path: str | None = None
+    draft_pr_url: str | None = None
+
+
 class QAState(TypedDict, total=False):
-    """Shared state passed across Phase 2A LangGraph nodes."""
+    """Shared state passed across Phase 2A and Phase 2B LangGraph nodes."""
 
     base_url: str
     fixtures_dir: str
     output_dir: str
     model_name: str
     publish_issue: bool
+    run_personas: bool
+    heal_file: str | None
+    create_draft_pr: bool
     inventory: dict
     plan: dict
     generated_test_code: str
@@ -139,3 +211,8 @@ class QAState(TypedDict, total=False):
     report_path: str
     issue_draft_path: str
     issue_url: str | None
+    a11y_report: dict
+    visual_review: dict
+    personas_report: dict
+    heal_result: dict
+    phase2b_report_path: str

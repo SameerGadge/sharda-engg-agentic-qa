@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from urllib.parse import urlparse
 
 from playwright.sync_api import Page, sync_playwright
 
@@ -15,16 +14,20 @@ from agentic_qa.models import (
     QAState,
     ViewportMetrics,
 )
+from agentic_qa.utils import is_first_party_url
 
 
-def _is_first_party(url: str, base_url: str) -> bool:
-    if not url:
-        return False
-    parsed = urlparse(url)
-    base_parsed = urlparse(base_url)
-    if parsed.scheme in {"data", "blob", "about"}:
-        return False
-    return parsed.hostname == base_parsed.hostname
+def _record_console_error(msg, base_url: str, sink: list[str]) -> None:
+    if msg.type != "error":
+        return
+    loc_url = (msg.location or {}).get("url", "")
+    if loc_url and not is_first_party_url(loc_url, base_url):
+        return
+    if not loc_url and any(
+        host in msg.text for host in ("google.com", "gstatic.com", "googleapis.com", "cloudflare")
+    ):
+        return
+    sink.append(msg.text)
 
 
 def _collect_viewport_metrics(page: Page, width: int, height: int) -> ViewportMetrics:
@@ -55,21 +58,13 @@ def explore_site(base_url: str) -> PageInventory:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.on(
                 "console",
-                lambda msg: (
-                    console_errors.append(msg.text)
-                    if msg.type == "error"
-                    and (
-                        not (msg.location or {}).get("url")
-                        or _is_first_party(msg.location["url"], base_url)
-                    )
-                    else None
-                ),
+                lambda msg: _record_console_error(msg, base_url, console_errors),
             )
             page.on(
                 "response",
                 lambda resp: (
                     http_errors.append(f"{resp.status} {resp.url}")
-                    if resp.status >= 400 and _is_first_party(resp.url, base_url)
+                    if resp.status >= 400 and is_first_party_url(resp.url, base_url)
                     else None
                 ),
             )

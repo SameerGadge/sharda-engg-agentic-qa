@@ -31,6 +31,18 @@ def triager_node(state: QAState) -> QAState:
         f"Generated Test Code:\n```python\n{state['generated_test_code']}\n```"
     )
     report: TriageReport = structured_llm.invoke(prompt)
+    exec_state = state["execution"]
+    if exec_state.get("exit_code") == 0 and exec_state.get("failed", 0) == 0 and exec_state.get("errors", 0) == 0:
+        report.overall_status = "healthy"
+        report.findings = []
+        report.should_open_issue = False
+    else:
+        has_actionable = any(
+            f.classification in {"real_bug", "selector_drift"} for f in report.findings
+        )
+        if not has_actionable and report.overall_status != "test_generation_error":
+            report.should_open_issue = False
+
     report_dict = report.model_dump()
 
     out_dir = Path(state["output_dir"])
