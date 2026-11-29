@@ -70,6 +70,8 @@ def run_sandboxed_pytest(
     test_file: Path,
     base_url: str,
     output_dir: Path,
+    stop_on_first_failure: bool = False,
+    use_conftest: bool = False,
 ) -> ExecutionResult:
     """Execute *test_file* via pytest in a credential-scrubbed subprocess."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -82,7 +84,8 @@ def run_sandboxed_pytest(
         "pytest",
         str(test_file),
         "-v",
-        "--noconftest",
+        *([] if use_conftest else ["--noconftest"]),
+        *(["-x"] if stop_on_first_failure else []),
         "--base-url",
         base_url,
         "--junitxml",

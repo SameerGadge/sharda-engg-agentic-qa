@@ -59,7 +59,7 @@ def test_healer_verifies_patch_and_generates_diff(tmp_path: Path) -> None:
         updated_code=healed_code,
     )
 
-    fake_structured = SimpleNamespace(invoke=lambda _prompt: fake_proposal)
+    fake_structured = SimpleNamespace(invoke=lambda _prompt, **_kw: fake_proposal)
     fake_llm = SimpleNamespace(with_structured_output=lambda _cls: fake_structured)
 
     with serve_fixtures("fixtures") as base_url:

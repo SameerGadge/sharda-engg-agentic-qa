@@ -175,7 +175,7 @@ class HealProposal(BaseModel):
     old_selector: str
     new_selector: str
     rationale: str
-    updated_code: str
+    updated_code: str = ""
 
 
 class HealResult(BaseModel):

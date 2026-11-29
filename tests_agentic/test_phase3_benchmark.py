@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from langchain_core.callbacks import UsageMetadataCallbackHandler
+
+from agentic_qa.benchmark.mutations import BENCHMARK_SCENARIOS
+from agentic_qa.benchmark.runner import run_benchmark
+from agentic_qa.observability import langfuse_trace_scope, summarize_usage
+
+
+def test_benchmark_scenario_catalog_matches_phase3_spec() -> None:
+    ids = {s.id for s in BENCHMARK_SCENARIOS}
+    assert {
+        "baseline",
+        "broken_anchor",
+        "wrong_whatsapp_number",
+        "removed_required_check",
+        "missing_alt_text",
+        "broken_image_path",
+        "selector_drift_form_id",
+        "selector_drift_nav_toggle",
+    }.issubset(ids)
+
+
+def test_observability_usage_and_langfuse_noop() -> None:
+    handler = UsageMetadataCallbackHandler()
+    handler.usage_metadata = {
+        "gemini-3.5-flash-lite": {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500}
+    }
+    summary = summarize_usage(handler)
+    assert summary.total_tokens == 1500
+    assert summary.actual_free_tier_usd == 0.0
+    assert summary.estimated_paid_equivalent_usd > 0.0
+
+    with langfuse_trace_scope("unit-noop") as (client, cb):
+        if client is None:
+            assert cb is None
+
+
+def test_deterministic_and_a11y_benchmark_against_fixtures(tmp_path: Path) -> None:
+    fixtures_snapshot = (Path("fixtures/index.html").read_text(encoding="utf-8"))
+    payload = run_benchmark(
+        fixtures_dir=Path("fixtures"),
+        output_dir=tmp_path / "bench",
+        run_agentic=False,
+    )
+    summary = payload["summary"]
+    by_id = {s["scenario_id"]: s for s in payload["scenarios"]}
+
+    # Baseline must have zero false positives
+    assert summary["false_positive_rate_phase1"] == 0.0
+    assert by_id["baseline"]["combined_detected"] is False
+
+    # All 5 injected bugs must be detected by Phase 1 + axe-core without mutating fixtures/
+    assert by_id["broken_anchor"]["phase1_detected"] is True
+    assert by_id["wrong_whatsapp_number"]["phase1_detected"] is True
+    assert by_id["removed_required_check"]["phase1_detected"] is True
+    assert by_id["broken_image_path"]["phase1_detected"] is True
+    assert by_id["missing_alt_text"]["a11y_detected"] is True
+    assert summary["detection_rate_combined"] == 1.0
+
+    # Selector-drift mutations break existing selectors cleanly
+    assert by_id["selector_drift_form_id"]["phase1_detected"] is True
+    assert by_id["selector_drift_nav_toggle"]["phase1_detected"] is True
+
+    # Original fixtures/index.html remains untouched
+    assert Path("fixtures/index.html").read_text(encoding="utf-8") == fixtures_snapshot
+    assert (tmp_path / "bench" / "benchmark_results.json").is_file()
+    assert (tmp_path / "bench" / "benchmark_report.md").is_file()
+    saved = json.loads((tmp_path / "bench" / "benchmark_results.json").read_text(encoding="utf-8"))
+    assert saved["summary"]["detection_rate_combined"] == 1.0

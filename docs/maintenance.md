@@ -134,7 +134,15 @@ Validates contact links, media assets, and overall first-party runtime health.
 
 ---
 
-## 7. Common Maintenance Tasks
+## 7. Phase 3 Evaluation Benchmark ([`src/agentic_qa/benchmark/`](../src/agentic_qa/benchmark/))
+
+- **[`mutations.py`](../src/agentic_qa/benchmark/mutations.py):** Non-destructively copies `fixtures/` to a temp directory per scenario (`baseline`, `broken_anchor`, `wrong_whatsapp_number`, `removed_required_check`, `missing_alt_text`, `broken_image_path`, `selector_drift_form_id`, `selector_drift_nav_toggle`).
+- **[`runner.py`](../src/agentic_qa/benchmark/runner.py):** Serves each mutated snapshot via `serve_fixtures()`, runs Phase 1 `pytest`, `axe-core` (`iframes: false`), Phase 2A LangGraph loop, and `Healer` on selector-drift scenarios. Writes `artifacts/phase3/benchmark_results.json` and `benchmark_report.md`.
+- **[`observability.py`](../src/agentic_qa/observability.py):** Tracks input/output/total tokens via `UsageMetadataCallbackHandler` and emits Langfuse OpenTelemetry spans/scores when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set (no-op otherwise).
+
+---
+
+## 8. Common Maintenance Tasks
 
 - **If the business phone or WhatsApp number changes on the live site:**
   Update `EXPECTED_TEL_HREF` / `EXPECTED_WA_HREF` in `tests/test_links_and_assets.py` and `WHATSAPP_NUMBER` in `tests/test_enquiry_form.py`.

@@ -38,7 +38,7 @@ def test_triager_prevents_issue_for_script_errors(tmp_path: Path) -> None:
         ],
         should_open_issue=True,
     )
-    fake_structured = SimpleNamespace(invoke=lambda _prompt: fake_report)
+    fake_structured = SimpleNamespace(invoke=lambda _prompt, **_kw: fake_report)
     fake_llm = SimpleNamespace(with_structured_output=lambda _cls: fake_structured)
     with patch("agentic_qa.nodes.triager.build_gemini_llm", return_value=fake_llm):
         out = triager_node(

@@ -2,7 +2,7 @@
 
 Automated QA test suite and CI pipeline for [https://sharda-engg.in](https://sharda-engg.in) (Sharda Engineering Works, Nagpur).
 
-> **Current Status:** Phase 1 (Deterministic Playwright CI Gate), Phase 2A (Advisory LangGraph QA Loop), and Phase 2B (Advisory Extensions: `axe-core`, multimodal screenshot reviewer, persona agents, and selector-drift healer) are implemented. Phases 3–4 are planned in [`.agents/rules/project-context.md`](.agents/rules/project-context.md).
+> **Current Status:** Phases 1 (Deterministic CI Gate), 2A (LangGraph QA Loop), 2B (Extensions), and 3 (Evaluation Benchmark & Bug Injection) are implemented. Phase 4 is planned in [`.agents/rules/project-context.md`](.agents/rules/project-context.md).
 
 ## Repository Structure
 
@@ -103,6 +103,18 @@ agentic-qa --phase2b --with-personas
 # Optional: heal a broken selector test file and generate a verified patch
 agentic-qa --phase2b --heal-file path/to/failing_test.py
 ```
+
+## Phase 3 — Evaluation Benchmark & Bug Injection
+
+Runs an 8-scenario benchmark (`baseline` + 5 injected bugs + 2 selector-drift mutations) against non-destructive temporary copies of `fixtures/` served locally via Python's `http.server`, reporting detection rate, false-positive rate, healing accuracy, token cost, and latency (with optional Langfuse tracing):
+
+```bash
+agentic-benchmark --model gemini-3.5-flash-lite
+# Fast deterministic + axe-core check without LLM calls:
+agentic-benchmark --skip-agentic
+```
+
+Outputs are written to `artifacts/phase3/benchmark_report.md` and `artifacts/phase3/benchmark_results.json`.
 
 ## Documentation
 

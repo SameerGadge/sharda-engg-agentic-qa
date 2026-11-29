@@ -34,7 +34,7 @@ def build_gemini_llm(
         "model": chosen_model,
         "google_api_key": get_gemini_api_key(),
         "timeout": 90,
-        "max_retries": 2,
+        "max_retries": 4,
     }
     if temperature is not None:
         kwargs["temperature"] = temperature

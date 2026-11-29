@@ -4,9 +4,12 @@ import ast
 import difflib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import time
+from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from playwright.sync_api import sync_playwright
 
 from agentic_qa.llm import build_gemini_llm
@@ -18,10 +21,9 @@ HEALER_SYSTEM_PROMPT = """You are a senior QA Healer fixing selector drift in a 
 
 Rules:
 1. Inspect the failing test code, pytest failure output, and current live HTML DOM.
-2. Identify the drifted/broken selector (`old_selector`) and the matching live selector (`new_selector`).
+2. Identify the exact drifted/broken selector literal (`old_selector`) as written in the failing test file, and the matching live selector (`new_selector`).
 3. Preserve the original test's intent and assertions—ONLY fix the drifted selector(s) (never weaken or delete assertions).
-4. Return valid Python Playwright code using snake_case `expect(...)` methods (`to_be_visible()`, `to_have_text()`, etc.).
-5. Never remove `window.open` stubs or change `wait_until="load"` to `networkidle`."""
+4. Leave `updated_code` empty if replacing `old_selector` with `new_selector` fixes the file cleanly; otherwise provide valid Python Playwright code using snake_case `expect(...)` methods."""
 
 
 def _fetch_live_html_snapshot(base_url: str) -> str:
@@ -90,6 +92,7 @@ def heal_test_file(
     output_dir: Path,
     model_name: str | None = None,
     create_draft_pr: bool = False,
+    callbacks: list[Any] | None = None,
 ) -> HealResult:
     """Attempt to heal selector drift in *target_file*, verify via sandboxed pytest, and emit patch."""
     healer_dir = output_dir / "healer"
@@ -104,10 +107,13 @@ def heal_test_file(
             rationale=f"Target test file not found: {target_file}",
         )
 
+    has_sibling_conftest = (target_file.parent / "conftest.py").is_file()
     initial_exec = run_sandboxed_pytest(
         test_file=target_file,
         base_url=base_url,
         output_dir=healer_dir / "before",
+        stop_on_first_failure=True,
+        use_conftest=has_sibling_conftest,
     )
     if (
         initial_exec.total > 0
@@ -136,9 +142,15 @@ def heal_test_file(
         f"Stdout tail:\n```\n{initial_exec.stdout[-3000:]}\n```\n\n"
         f"Current HTML snapshot:\n```html\n{live_html}\n```"
     )
-    proposal: HealProposal = structured_llm.invoke(prompt)
+    invoke_cfg: RunnableConfig | None = {"callbacks": callbacks} if callbacks else None
+    proposal: HealProposal = structured_llm.invoke(prompt, config=invoke_cfg)
 
-    candidate_code = proposal.updated_code.rstrip() + "\n"
+    if proposal.old_selector and proposal.old_selector in original_code:
+        candidate_code = original_code.replace(
+            proposal.old_selector, proposal.new_selector
+        ).rstrip() + "\n"
+    else:
+        candidate_code = proposal.updated_code.rstrip() + "\n"
     try:
         ast.parse(candidate_code)
     except SyntaxError as exc:
@@ -158,11 +170,14 @@ def heal_test_file(
 
     candidate_path = healer_dir / f"healed_{target_file.name}"
     candidate_path.write_text(candidate_code, encoding="utf-8")
+    if has_sibling_conftest:
+        shutil.copy2(target_file.parent / "conftest.py", healer_dir / "conftest.py")
 
     after_exec = run_sandboxed_pytest(
         test_file=candidate_path,
         base_url=base_url,
         output_dir=healer_dir / "after",
+        use_conftest=has_sibling_conftest,
     )
     verified_passing = (
         after_exec.exit_code == 0

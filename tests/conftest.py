@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from urllib.parse import urlparse
 
 import pytest
-from playwright.sync_api import ConsoleMessage, Page, Request, Response
+from playwright.sync_api import ConsoleMessage, Page, Request, Response, expect
 
 
 def is_first_party_url(url: str, base_url: str) -> bool:
@@ -72,6 +73,17 @@ class FirstPartyDiagnostics:
         assert not self.page_errors, f"Uncaught page errors: {self.page_errors}"
         assert not self.failed_requests, f"First-party failed requests: {self.failed_requests}"
         assert not self.http_errors, f"First-party HTTP >= 400 responses: {self.http_errors}"
+
+
+@pytest.fixture
+def page(page: Page) -> Page:
+    """Optionally tighten Playwright action/expect timeouts for local benchmark runs."""
+    fast_ms = os.environ.get("QA_FAST_TIMEOUT_MS")
+    if fast_ms:
+        ms = int(fast_ms)
+        page.set_default_timeout(ms)
+        expect.set_options(timeout=ms)
+    return page
 
 
 @pytest.fixture

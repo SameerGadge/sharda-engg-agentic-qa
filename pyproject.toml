@@ -19,10 +19,12 @@ agentic = [
   "pydantic>=2.7.0",
   "python-dotenv>=1.0.0",
   "axe-playwright-python>=0.1.7",
+  "langfuse>=3.0.0",
 ]
 
 [project.scripts]
 agentic-qa = "agentic_qa.cli:main"
+agentic-benchmark = "agentic_qa.benchmark.runner:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
