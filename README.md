@@ -16,6 +16,7 @@ Automated QA test suite and CI pipeline for [https://sharda-engg.in](https://sha
 │       └── ci.yml                   # Deterministic GitHub Actions CI gate
 ├── docs/
 │   └── maintenance.md               # Detailed guide to files, tests, and maintenance
+├── fixtures/                        # Local static snapshot of sharda-engg.in for offline QA
 ├── tests/
 │   ├── conftest.py                  # Shared fixtures & first-party error diagnostics
 │   ├── test_enquiry_form.py         # Form validation & WhatsApp URL/message tests
@@ -42,16 +43,17 @@ playwright install chromium
 
 ### Running the Test Suite
 
-Run against the live production site (default `base_url` configured in `pyproject.toml`):
+Run against the local static mirror in `fixtures/` (zero traffic to the live site):
+
+```bash
+python3 -m http.server 8000 --bind 127.0.0.1 --directory fixtures &
+pytest -v --base-url http://127.0.0.1:8000
+```
+
+Run against the live production site (default `base_url` configured in `pyproject.toml`, strictly read-only):
 
 ```bash
 pytest -v
-```
-
-Run against an alternate target (for example, a local static server):
-
-```bash
-pytest -v --base-url http://localhost:8000
 ```
 
 Inspect Playwright traces after a failure:

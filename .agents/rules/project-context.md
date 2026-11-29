@@ -21,3 +21,4 @@ Primary language: **Python**. Budget: **$0** (open-source + free tiers only: Git
 2. **Isolate third-party noise:** Filter console/network error assertions to first-party origins (`sharda-engg.in` / `localhost`). Avoid `wait_until="networkidle"`.
 3. **Sandbox Executor:** Never run LLM-generated `pytest` code in a job/step with write-enabled `GITHUB_TOKEN`.
 4. **Phase-by-phase:** Work strictly one phase at a time and wait for explicit approval before starting the next. Keep explanations brief.
+5. **Strictly read-only against live site:** Never write data, submit live forms/messages, or trigger external actions (WhatsApp, phone, email) against `https://sharda-engg.in` without explicit instruction. Always stub side-effecting calls (e.g., `window.open`) or test against local `fixtures/`.

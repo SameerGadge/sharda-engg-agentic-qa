@@ -106,7 +106,20 @@ Validates contact links, media assets, and overall first-party runtime health.
 
 ---
 
-## 5. Common Maintenance Tasks
+## 5. Local Static Mirror ([`fixtures/`](../fixtures/))
+
+`fixtures/` stores a local static snapshot of `https://sharda-engg.in` (`index.html`, `style.css`, `script.js`, and `images/`) so tests and upcoming Phase 2/3 experiments can run locally with zero traffic to the live site:
+
+- The Cloudflare-injected `/cdn-cgi/scripts/.../email-decode.min.js` tag is stripped from `fixtures/index.html` so local static serving produces zero `404` responses.
+- Serve and test locally:
+  ```bash
+  python3 -m http.server 8000 --bind 127.0.0.1 --directory fixtures &
+  pytest -v --base-url http://127.0.0.1:8000
+  ```
+
+---
+
+## 6. Common Maintenance Tasks
 
 - **If the business phone or WhatsApp number changes on the live site:**
   Update `EXPECTED_TEL_HREF` / `EXPECTED_WA_HREF` in `tests/test_links_and_assets.py` and `WHATSAPP_NUMBER` in `tests/test_enquiry_form.py`.
