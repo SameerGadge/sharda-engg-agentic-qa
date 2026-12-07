@@ -7,6 +7,15 @@ on:
   schedule:
     - cron: "0 2 * * *"
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Test target: live site (read-only) or local fixtures/"
+        type: choice
+        options:
+          - live
+          - fixtures
+        required: false
+        default: live
 
 permissions:
   contents: read
@@ -35,7 +44,7 @@ jobs:
         run: playwright install --with-deps chromium
 
       - name: Run deterministic Playwright suite
-        run: pytest -v --base-url https://sharda-engg.in
+        run: pytest tests -v --target "${{ inputs.target || 'live' }}"
 
       - name: Upload Playwright traces and screenshots on failure
         if: failure()

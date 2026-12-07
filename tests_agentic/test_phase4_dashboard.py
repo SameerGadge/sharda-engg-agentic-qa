@@ -176,3 +176,144 @@ def test_dashboard_generation_history_and_playwright_render(tmp_path: Path) -> N
                 browser.close()
 
     assert console_errors == []
+
+
+def test_dashboard_renders_failed_tests_for_phase1_phase2a_and_phase3(tmp_path: Path) -> None:
+    artifacts_root = _write_sample_artifacts(tmp_path / "artifacts")
+    (artifacts_root / "phase2a" / "execution.json").write_text(
+        json.dumps(
+            {
+                "failures": [
+                    {
+                        "test_name": "test_advisory_form_select_options[chromium]",
+                        "message": "AssertionError: expected option value attribute",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (artifacts_root / "phase2a" / "triage.json").write_text(
+        json.dumps(
+            {
+                "summary": "1 test failed out of 4.",
+                "findings": [
+                    {
+                        "test_name": "test_advisory_form_select_options",
+                        "classification": "test_flaky_or_broken_script",
+                        "severity": "low",
+                        "root_cause": "Option elements omit explicit value attributes.",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Fallback enrichment from phase3/<scenario>/phase1_junit.xml + phase2a artifacts
+    scen_dir = artifacts_root / "phase3" / "selector_drift_form_id"
+    (scen_dir / "phase2a").mkdir(parents=True, exist_ok=True)
+    (scen_dir / "phase1_junit.xml").write_text(
+        '<testsuite tests="13" failures="1" errors="0" skipped="0">'
+        '<testcase name="test_enquiry_form_rejects_empty[chromium]">'
+        '<failure message="TimeoutError: #enquiry-form not found"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (scen_dir / "phase2a" / "execution.json").write_text(
+        json.dumps(
+            {
+                "failures": [
+                    {
+                        "test_name": "test_advisory_quote_submit[chromium]",
+                        "message": "Timeout waiting for submit response",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (scen_dir / "phase2a" / "triage.json").write_text(
+        json.dumps(
+            {
+                "findings": [
+                    {
+                        "test_name": "test_advisory_quote_submit[chromium]",
+                        "classification": "real_bug",
+                        "severity": "high",
+                        "root_cause": "Form ID drifted breaking handler.",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    junit_path = tmp_path / "phase1.xml"
+    junit_path.write_text(
+        '<testsuite tests="13" failures="1" errors="0" skipped="0">'
+        '<testcase name="test_broken_nav_link[chromium]">'
+        '<failure message="AssertionError: expected #services"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "dashboard"
+    html_path = dashboard.generate_dashboard(artifacts_root, out_dir, phase1_junit=junit_path)
+    html_text = html_path.read_text(encoding="utf-8")
+    data = json.loads((out_dir / "dashboard_data.json").read_text(encoding="utf-8"))
+
+    assert data["phase1"]["failures"][0]["test_name"] == "test_broken_nav_link[chromium]"
+    assert data["phase2a"]["failures"][0]["classification"] == "test_flaky_or_broken_script"
+    drift_scen = data["phase3"]["scenarios"][1]
+    assert drift_scen["phase1_failures"][0]["test_name"] == "test_enquiry_form_rejects_empty[chromium]"
+    assert drift_scen["agentic_failures"][0]["test_name"] == "test_advisory_quote_submit[chromium]"
+
+    assert "test_broken_nav_link[chromium]" in html_text
+    assert "test_advisory_form_select_options[chromium]" in html_text
+    assert "Option elements omit explicit value attributes." in html_text
+    assert "test_enquiry_form_rejects_empty[chromium]" in html_text
+    assert "test_advisory_quote_submit[chromium]" in html_text
+    assert "Form ID drifted breaking handler." in html_text
+    assert 'id="save-pdf-btn"' in html_text
+    assert 'id="theme-toggle-btn"' in html_text
+    assert ':root[data-theme="dark"]' in html_text
+    assert "@media print" in html_text
+    assert "Sharda_QA_Report_" in html_text
+    assert "Phase 3 Failed Tests by Scenario" in html_text
+    assert 'class="fail-pill no-print"' in html_text
+    assert 'class="p3-scenario-fail"' in html_text
+
+
+def test_dashboard_cli_exports_pdf_report(tmp_path: Path) -> None:
+    artifacts_root = _write_sample_artifacts(tmp_path / "artifacts")
+    out_dir = tmp_path / "dashboard"
+    custom_pdf = tmp_path / "custom" / "report.pdf"
+
+    rc = dashboard.main(
+        [
+            "--artifacts-dir",
+            str(artifacts_root),
+            "--output-dir",
+            str(out_dir),
+            "--pdf",
+        ]
+    )
+    assert rc == 0
+    default_pdfs = list(out_dir.glob("qa_report_*.pdf"))
+    assert len(default_pdfs) == 1
+    assert default_pdfs[0].read_bytes().startswith(b"%PDF-")
+
+    rc_custom = dashboard.main(
+        [
+            "--artifacts-dir",
+            str(artifacts_root),
+            "--output-dir",
+            str(out_dir),
+            "--pdf-path",
+            str(custom_pdf),
+        ]
+    )
+    assert rc_custom == 0
+    assert custom_pdf.is_file()
+    assert custom_pdf.read_bytes().startswith(b"%PDF-")

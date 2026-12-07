@@ -11,8 +11,11 @@ This document describes every file, fixture, selector contract, and CI configura
 - **`[tool.pytest.ini_options]`:**
   - `testpaths = ["tests"]`: restricts test discovery to `tests/`.
   - `pythonpath = ["."]`: allows `from tests.conftest import ...` regardless of whether `pytest` is invoked directly or via `python -m pytest`.
-  - `base_url = "https://sharda-engg.in"`: default target URL; can be overridden via CLI (`pytest --base-url http://localhost:8000`).
   - `addopts = "--tracing retain-on-failure --screenshot only-on-failure --output test-results"`: captures failure traces and screenshots without bloating passing runs.
+- **Target Selection (`tests/conftest.py`):**
+  - `pytest` / `pytest tests --target fixtures` (default) automatically serves `fixtures/` over `127.0.0.1`.
+  - `pytest tests --target live` runs read-only against `https://sharda-engg.in`.
+  - `pytest --base-url <url>` overrides `--target` for custom/benchmark servers.
 
 ### [`.gitignore`](../.gitignore)
 Excludes Python virtual environments (`.venv/`, `venv/`), bytecode/build artifacts (`__pycache__/`, `*.egg-info/`, `.pytest_cache/`), Playwright failure artifacts (`test-results/`, `playwright-report/`, `blob-report/`), environment files (`.env`, `.env.*` except `.env.example`), and macOS `.DS_Store` files.
@@ -121,7 +124,7 @@ Validates contact links, media assets, and overall first-party runtime health.
 
 ## 6. Phase 2A & 2B Advisory Pipeline ([`src/agentic_qa/`](../src/agentic_qa/))
 
-- **CLI ([`cli.py`](../src/agentic_qa/cli.py)):** `agentic-qa` defaults to serving `fixtures/` locally on `127.0.0.1` and rejects non-local `--base-url` targets unless `--allow-live-readonly` is passed.
+- **CLI ([`cli.py`](../src/agentic_qa/cli.py)):** `agentic-qa` supports `--target fixtures` (default, serves `fixtures/` locally on `127.0.0.1`) or `--target live` (`https://sharda-engg.in`, strictly read-only with `window.open` stubbed), and rejects arbitrary non-local `--base-url` targets unless `--allow-live-readonly` is passed.
 - **Phase 2A ([`graph.py`](../src/agentic_qa/graph.py)):** `explorer -> planner -> writer -> executor -> triager -> reporter` writes outputs to `artifacts/phase2a/`.
   - `executor.py` executes generated tests in a credential-scrubbed subprocess (`build_sandboxed_env` strips `GITHUB_TOKEN`, `GH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `*_TOKEN`).
   - `triager.py` deterministically prevents opening issues unless `real_bug` or `selector_drift` (or `test_generation_error`) is found.

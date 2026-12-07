@@ -3,6 +3,14 @@ name: Phase 4A Static QA Dashboard
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: "Phase 1 target for JUnit metrics: local fixtures/ or live site"
+        type: choice
+        options:
+          - fixtures
+          - live
+        required: false
+        default: fixtures
       deploy_pages:
         description: "Deploy to GitHub Pages (requires public repo or paid GitHub plan)"
         type: boolean
@@ -39,15 +47,11 @@ jobs:
       - name: Install Playwright Chromium
         run: playwright install --with-deps chromium
 
-      - name: Run Phase 1 against local fixtures for JUnit metrics
+      - name: Run Phase 1 for JUnit metrics
         continue-on-error: true
         run: |
-          python3 -m http.server 8000 --bind 127.0.0.1 --directory fixtures >/dev/null 2>&1 &
-          SERVER_PID=$!
-          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
-          sleep 1
           mkdir -p artifacts/phase1
-          pytest -v --base-url http://127.0.0.1:8000 --junitxml artifacts/phase1/junit.xml
+          pytest tests -v --target "${{ inputs.target || 'fixtures' }}" --junitxml artifacts/phase1/junit.xml
 
       - name: Generate static dashboard
         run: |

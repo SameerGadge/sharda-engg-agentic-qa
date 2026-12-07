@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 
@@ -66,12 +67,51 @@ def _parse_junit_xml(junit_path: Path) -> tuple[int, int, int, int, int, list[Fa
     return total, passed, failed, errors, skipped, failures
 
 
+def _run_streaming_pytest(cmd: list[str], env: dict[str, str], timeout: int = 180) -> tuple[int, str, str]:
+    """Run pytest while streaming combined stdout/stderr lines to the terminal."""
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        proc.kill()
+
+    timer = threading.Timer(float(timeout), _on_timeout)
+    timer.start()
+    lines: list[str] = []
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.append(line)
+            print(f"  | {line}", end="", flush=True)
+        returncode = proc.wait()
+    finally:
+        timer.cancel()
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+    full_out = "".join(lines)
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout, output=full_out)
+    return returncode, full_out, ""
+
+
 def run_sandboxed_pytest(
     test_file: Path,
     base_url: str,
     output_dir: Path,
     stop_on_first_failure: bool = False,
     use_conftest: bool = False,
+    stream_output: bool = False,
+    headed: bool = False,
+    slow_mo: int = 0,
 ) -> ExecutionResult:
     """Execute *test_file* via pytest in a credential-scrubbed subprocess."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -86,6 +126,8 @@ def run_sandboxed_pytest(
         "-v",
         *([] if use_conftest else ["--noconftest"]),
         *(["-x"] if stop_on_first_failure else []),
+        *(["--headed"] if headed else []),
+        *(["--slowmo", str(slow_mo)] if slow_mo > 0 else []),
         "--base-url",
         base_url,
         "--junitxml",
@@ -99,19 +141,24 @@ def run_sandboxed_pytest(
     ]
 
     started = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        env=build_sandboxed_env(),
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
+    env = build_sandboxed_env()
+    if stream_output:
+        returncode, raw_stdout, raw_stderr = _run_streaming_pytest(cmd, env=env, timeout=180)
+    else:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        returncode, raw_stdout, raw_stderr = proc.returncode, proc.stdout, proc.stderr
     duration = round(time.monotonic() - started, 2)
 
     total, passed, failed, errors, skipped, failures = _parse_junit_xml(junit_path)
     return ExecutionResult(
-        exit_code=proc.returncode,
+        exit_code=returncode,
         total=total,
         passed=passed,
         failed=failed,
@@ -120,8 +167,8 @@ def run_sandboxed_pytest(
         duration_seconds=duration,
         test_file_path=str(test_file),
         junit_xml_path=str(junit_path),
-        stdout=proc.stdout[-8000:],
-        stderr=proc.stderr[-4000:],
+        stdout=raw_stdout[-8000:],
+        stderr=raw_stderr[-4000:],
         failures=failures,
     )
 
@@ -133,6 +180,9 @@ def executor_node(state: QAState) -> QAState:
         test_file=Path(state["generated_test_path"]),
         base_url=state["base_url"],
         output_dir=out_dir,
+        stream_output=bool(state.get("stream_output", False)),
+        headed=bool(state.get("headed", False)),
+        slow_mo=int(state.get("slow_mo") or 0),
     )
     result_dict = result.model_dump()
     (out_dir / "execution.json").write_text(

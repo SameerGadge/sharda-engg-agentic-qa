@@ -26,9 +26,13 @@ Rules:
 4. Leave `updated_code` empty if replacing `old_selector` with `new_selector` fixes the file cleanly; otherwise provide valid Python Playwright code using snake_case `expect(...)` methods."""
 
 
-def _fetch_live_html_snapshot(base_url: str) -> str:
+def _fetch_live_html_snapshot(
+    base_url: str,
+    headed: bool = False,
+    slow_mo: int = 0,
+) -> str:
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = pw.chromium.launch(headless=not headed, slow_mo=slow_mo)
         try:
             page = browser.new_page()
             page.goto(base_url, wait_until="load")
@@ -93,6 +97,9 @@ def heal_test_file(
     model_name: str | None = None,
     create_draft_pr: bool = False,
     callbacks: list[Any] | None = None,
+    stream_output: bool = False,
+    headed: bool = False,
+    slow_mo: int = 0,
 ) -> HealResult:
     """Attempt to heal selector drift in *target_file*, verify via sandboxed pytest, and emit patch."""
     healer_dir = output_dir / "healer"
@@ -114,6 +121,9 @@ def heal_test_file(
         output_dir=healer_dir / "before",
         stop_on_first_failure=True,
         use_conftest=has_sibling_conftest,
+        stream_output=stream_output,
+        headed=headed,
+        slow_mo=slow_mo,
     )
     if (
         initial_exec.total > 0
@@ -130,7 +140,7 @@ def heal_test_file(
         )
 
     original_code = target_file.read_text(encoding="utf-8")
-    live_html = _fetch_live_html_snapshot(base_url)
+    live_html = _fetch_live_html_snapshot(base_url, headed=headed, slow_mo=slow_mo)
 
     llm = build_gemini_llm(model_name=model_name)
     structured_llm = llm.with_structured_output(HealProposal)
@@ -178,6 +188,9 @@ def heal_test_file(
         base_url=base_url,
         output_dir=healer_dir / "after",
         use_conftest=has_sibling_conftest,
+        stream_output=stream_output,
+        headed=headed,
+        slow_mo=slow_mo,
     )
     verified_passing = (
         after_exec.exit_code == 0
@@ -271,5 +284,8 @@ def healer_node(state: QAState) -> QAState:
         output_dir=out_dir,
         model_name=state.get("model_name"),
         create_draft_pr=bool(state.get("create_draft_pr", False)),
+        stream_output=bool(state.get("stream_output", False)),
+        headed=bool(state.get("headed", False)),
+        slow_mo=int(state.get("slow_mo") or 0),
     )
     return {"heal_result": result.model_dump()}

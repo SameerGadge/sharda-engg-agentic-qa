@@ -3,6 +3,14 @@ name: Phase 2A Advisory Agentic QA
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: "Test target: local fixtures/ or live site (read-only)"
+        type: choice
+        options:
+          - fixtures
+          - live
+        required: false
+        default: fixtures
       model:
         description: "Gemini model name"
         required: false
@@ -41,16 +49,17 @@ jobs:
       - name: Install Playwright Chromium browser
         run: playwright install --with-deps chromium
 
-      - name: Run Phase 2A LangGraph pipeline against local fixtures
+      - name: Run Phase 2A LangGraph pipeline
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           agentic-qa \
+            --target "${{ inputs.target || 'fixtures' }}" \
             --fixtures fixtures \
             --output-dir artifacts/phase2a \
             --model "${{ github.event.inputs.model || 'gemini-3.5-flash-lite' }}"
 
-      - name: Run Phase 2B Extensions against local fixtures
+      - name: Run Phase 2B Extensions
         if: ${{ inputs.run_phase2b }}
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -58,6 +67,7 @@ jobs:
           agentic-qa \
             --phase2b \
             --with-personas \
+            --target "${{ inputs.target || 'fixtures' }}" \
             --fixtures fixtures \
             --output-dir artifacts/phase2b \
             --model "${{ github.event.inputs.model || 'gemini-3.5-flash-lite' }}"

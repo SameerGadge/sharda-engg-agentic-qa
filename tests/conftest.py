@@ -1,11 +1,71 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
+from pathlib import Path
+import threading
+from typing import Iterator
 from urllib.parse import urlparse
 
 import pytest
 from playwright.sync_api import ConsoleMessage, Page, Request, Response, expect
+
+
+LIVE_SITE_URL = "https://sharda-engg.in"
+FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
+
+
+class _QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--target",
+        action="store",
+        choices=["fixtures", "live"],
+        default=None,
+        help="Target to test: 'fixtures' (local mirror, default) or 'live' (https://sharda-engg.in, read-only).",
+    )
+
+
+@pytest.fixture(scope="session")
+def base_url(request: pytest.FixtureRequest) -> Iterator[str]:
+    """Resolve test target from --target or --base-url (defaults to local fixtures/)."""
+    target = request.config.getoption("--target")
+    explicit_url = request.config.getoption("--base-url")
+
+    if target and explicit_url:
+        raise pytest.UsageError("Pass either --target or --base-url, not both.")
+
+    if explicit_url:
+        yield explicit_url.rstrip("/")
+        return
+
+    if target == "live":
+        yield LIVE_SITE_URL
+        return
+
+    if not FIXTURES_DIR.is_dir():
+        raise pytest.UsageError(
+            f"Local fixtures directory not found at {FIXTURES_DIR}. "
+            "Pass --target live or --base-url <url>."
+        )
+
+    handler = partial(_QuietHandler, directory=str(FIXTURES_DIR))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def is_first_party_url(url: str, base_url: str) -> bool:

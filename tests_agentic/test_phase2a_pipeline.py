@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from agentic_qa import cli
+from agentic_qa import llm as qa_llm
 from agentic_qa import models as qa_models
 from agentic_qa.graph import build_phase2a_graph
 from agentic_qa.nodes.executor import build_sandboxed_env, run_sandboxed_pytest
@@ -69,6 +70,18 @@ def test_sandboxed_env_strips_tokens_and_keys() -> None:
 def test_cli_refuses_non_local_url_without_flag() -> None:
     rc = cli.main(["--base-url", "https://sharda-engg.in", "--explore-only"])
     assert rc == 2
+
+
+def test_cli_target_selects_fixtures_or_live(tmp_path: Path) -> None:
+    with patch("agentic_qa.cli.explorer_node") as mock_exp:
+        mock_exp.return_value = {"inventory": {"mobile_metrics": {}}}
+        rc_live = cli.main(["--target", "live", "--explore-only", "--output-dir", str(tmp_path / "live")])
+        assert rc_live == 0
+        assert mock_exp.call_args[0][0]["base_url"] == cli.LIVE_SITE_URL
+
+        rc_fix = cli.main(["--target", "fixtures", "--explore-only", "--output-dir", str(tmp_path / "fix")])
+        assert rc_fix == 0
+        assert mock_exp.call_args[0][0]["base_url"].startswith("http://127.0.0.1:")
 
 
 def test_explorer_and_sandboxed_executor_against_fixtures(tmp_path: Path) -> None:
@@ -166,3 +179,91 @@ def test_reporter_and_graph_compilation(tmp_path: Path) -> None:
     summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
     assert summary["overall_status"] == "healthy"
     assert summary["should_open_issue"] is False
+
+
+def test_cli_streaming_and_headed_flags(tmp_path: Path, capsys) -> None:
+    from langgraph.graph import END, START, StateGraph
+
+    graph = StateGraph(qa_models.QAState)
+    graph.add_node(
+        "explorer",
+        lambda _s: {
+            "inventory": {
+                "title": "Demo",
+                "nav_links": [],
+                "forms": [],
+                "media": [],
+                "mobile_metrics": {"has_horizontal_overflow": False},
+            }
+        },
+    )
+    graph.add_edge(START, "explorer")
+    graph.add_edge("explorer", END)
+    app = graph.compile()
+
+    final = cli._stream_graph(app, {"base_url": "http://127.0.0.1:8000"}, verbose=True)
+    captured = capsys.readouterr().out
+    assert "[explorer] starting..." in captured
+    assert "[explorer] completed in " in captured
+    assert "title='Demo'" in captured
+    assert final["inventory"]["title"] == "Demo"
+
+    with patch("agentic_qa.cli.explorer_node") as mock_exp:
+        mock_exp.return_value = {"inventory": {"mobile_metrics": {}}}
+        rc = cli.main(
+            [
+                "--target",
+                "live",
+                "--explore-only",
+                "--headed",
+                "--slowmo",
+                "250",
+                "--quiet",
+                "--output-dir",
+                str(tmp_path / "live"),
+            ]
+        )
+        assert rc == 0
+        passed_state = mock_exp.call_args[0][0]
+        assert passed_state["headed"] is True
+        assert passed_state["slow_mo"] == 250
+        assert passed_state["stream_output"] is False
+
+
+def test_run_sandboxed_pytest_streams_output(tmp_path: Path, capsys) -> None:
+    test_file = tmp_path / "test_stream_ok.py"
+    test_file.write_text("def test_ok() -> None:\n    assert 1 + 1 == 2\n", encoding="utf-8")
+
+    result = run_sandboxed_pytest(
+        test_file=test_file,
+        base_url="http://127.0.0.1:8000",
+        output_dir=tmp_path / "exec_stream",
+        stream_output=True,
+    )
+    captured = capsys.readouterr().out
+    assert "  | " in captured
+    assert "test_ok PASSED" in captured
+    assert result.exit_code == 0
+    assert result.passed == 1
+    assert "1 passed" in result.stdout
+
+
+def test_build_gemini_llm_loads_dotenv_before_resolving_model(monkeypatch) -> None:
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    def fake_load_dotenv() -> bool:
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-custom-from-dotenv")
+        return True
+
+    with (
+        patch.object(qa_llm, "load_dotenv", side_effect=fake_load_dotenv),
+        patch.object(qa_llm, "ChatGoogleGenerativeAI") as mock_chat,
+    ):
+        qa_llm.build_gemini_llm()
+
+    mock_chat.assert_called_once()
+    assert mock_chat.call_args.kwargs["model"] == "gemini-custom-from-dotenv"
+    assert mock_chat.call_args.kwargs["google_api_key"] == "test-key"

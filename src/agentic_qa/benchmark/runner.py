@@ -18,6 +18,7 @@ from agentic_qa.benchmark.mutations import (
     MutationScenario,
     prepare_mutated_site,
 )
+from agentic_qa.dashboard import collect_agentic_failures
 from agentic_qa.graph import build_phase2a_graph
 from agentic_qa.llm import DEFAULT_GEMINI_MODEL
 from agentic_qa.nodes.a11y import run_axe_scan
@@ -40,6 +41,8 @@ class ScenarioResult:
     a11y_violations: list[str]
     new_a11y_violations: list[str]
     a11y_detected: bool
+    phase1_failures: list[dict[str, str]] = field(default_factory=list)
+    agentic_failures: list[dict[str, Any]] = field(default_factory=list)
     agentic_ran: bool = False
     agentic_status: str | None = None
     agentic_should_open_issue: bool = False
@@ -59,7 +62,9 @@ class ScenarioResult:
     notes: list[str] = field(default_factory=list)
 
 
-def _run_phase1_suite(base_url: str, junit_path: Path, pw_out: Path) -> tuple[int, int, int]:
+def _run_phase1_suite(
+    base_url: str, junit_path: Path, pw_out: Path
+) -> tuple[int, int, int, list[dict[str, str]]]:
     cmd = [
         sys.executable,
         "-m",
@@ -83,8 +88,9 @@ def _run_phase1_suite(base_url: str, junit_path: Path, pw_out: Path) -> tuple[in
         timeout=180,
         check=False,
     )
-    total, passed, failed, errors, _skipped, _failures = _parse_junit_xml(junit_path)
-    return total, passed, failed + errors
+    total, passed, failed, errors, _skipped, failures = _parse_junit_xml(junit_path)
+    failure_dicts = [{"test_name": f.test_name, "message": f.message} for f in failures]
+    return total, passed, failed + errors, failure_dicts
 
 
 def _compute_summary(results: list[ScenarioResult], total_latency: float, lf_enabled: bool) -> dict[str, Any]:
@@ -222,7 +228,7 @@ def run_benchmark(
                         callbacks.append(lf_cb)
 
                     # 1. Phase 1 deterministic suite
-                    p1_total, p1_passed, p1_failed = _run_phase1_suite(
+                    p1_total, p1_passed, p1_failed, p1_failures = _run_phase1_suite(
                         base_url,
                         scen_out / "phase1_junit.xml",
                         scen_out / "phase1_pw",
@@ -247,6 +253,7 @@ def run_benchmark(
                     agentic_passed = 0
                     agentic_total = 0
                     agentic_detected = False
+                    agentic_failures: list[dict[str, Any]] = []
 
                     if compiled_graph is not None:
                         agentic_ran = True
@@ -279,6 +286,7 @@ def run_benchmark(
                             f.get("classification") == "real_bug"
                             for f in triage.get("findings", [])
                         )
+                        agentic_failures = collect_agentic_failures(execution, triage)
 
                     # 4. Selector-drift Healer evaluation
                     heal_attempted = heal_healed = heal_verified = False
@@ -327,6 +335,7 @@ def run_benchmark(
                             phase1_passed=p1_passed,
                             phase1_failed=p1_failed,
                             phase1_detected=p1_detected,
+                            phase1_failures=p1_failures,
                             a11y_violations=a11y_ids,
                             new_a11y_violations=new_a11y,
                             a11y_detected=a11y_detected,
@@ -336,6 +345,7 @@ def run_benchmark(
                             agentic_passed=agentic_passed,
                             agentic_total=agentic_total,
                             agentic_detected=agentic_detected,
+                            agentic_failures=agentic_failures,
                             combined_detected=combined_detected,
                             heal_attempted=heal_attempted,
                             heal_healed=heal_healed,

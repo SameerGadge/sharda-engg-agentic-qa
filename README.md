@@ -104,6 +104,7 @@ Runs via `agentic-qa --phase2b`:
 │   ├── llm.py                         # Gemini API client config
 │   ├── models.py                      # Pydantic schemas & QAState
 │   ├── observability.py               # Token/cost tracker & Langfuse tracing
+│   ├── pipeline.py                    # `agentic-pipeline` full end-to-end runner
 │   ├── server.py                      # Local ephemeral static HTTP server
 │   └── utils.py                       # First-party origin helper
 ├── tests/                             # Phase 1 deterministic Playwright suite
@@ -139,33 +140,47 @@ cp .env.example .env
 # Edit .env and set GEMINI_API_KEY=... (and GEMINI_MODEL=gemini-3.5-flash-lite)
 ```
 
-### 2. Run Each Phase Locally
+### 2. Choose Target: Local Fixture vs Live Site
+
+Both `pytest` (Phase 1) and `agentic-qa` (Phases 2A/2B) let you choose between `--target fixtures` (local static mirror, default) and `--target live` (`https://sharda-engg.in`, strictly read-only with `window.open` stubbed). GitHub Actions workflows also expose a **Target (`fixtures` / `live`)** dropdown under **Run workflow**.
 
 ```bash
-# Phase 1 against local fixtures/ (zero traffic to live site):
-python3 -m http.server 8000 --bind 127.0.0.1 --directory fixtures &
-pytest -v --base-url http://127.0.0.1:8000
+# Phase 1 against local fixtures/ (starts ephemeral server automatically):
+pytest -v
+# or explicitly:
+pytest tests -v --target fixtures
 
 # Phase 1 against live site (strictly read-only; window.open stubbed):
-pytest -v
+pytest tests -v --target live
 
 # Phase 2A Explorer only (no API key needed):
-agentic-qa --explore-only
+agentic-qa --explore-only --target fixtures
+agentic-qa --explore-only --target live
 
-# Phase 2A full loop against local fixtures/:
-agentic-qa
+# Phase 2A full loop (choose fixtures or live):
+agentic-qa --target fixtures
+agentic-qa --target live
 
-# Phase 2B extensions (a11y + visual review + optional personas) against local fixtures/:
-agentic-qa --phase2b --with-personas
+# Phase 2B extensions (a11y + visual review + optional personas):
+agentic-qa --phase2b --with-personas --target fixtures
+agentic-qa --phase2b --with-personas --target live
 
 # Phase 3 bug-injection benchmark (full Gemini + Healer):
 agentic-benchmark --model gemini-3.5-flash-lite
 # Or fast deterministic + axe-core only (no LLM calls):
 agentic-benchmark --skip-agentic
 
-# Phase 4A static dashboard:
+# Phase 4A static dashboard (plus optional PDF export):
 agentic-dashboard --artifacts-dir artifacts --output-dir artifacts/dashboard
+agentic-dashboard --artifacts-dir artifacts --output-dir artifacts/dashboard --pdf
 python3 -m http.server 8000 --bind 127.0.0.1 --directory artifacts/dashboard
+
+# Full pipeline in one go (Phases 1 -> 2A -> 2B -> 3 -> 4A dashboard):
+agentic-pipeline --target fixtures
+# With PDF report export, live read-only target, or fast no-LLM run:
+agentic-pipeline --pdf
+agentic-pipeline --target live
+agentic-pipeline --skip-agentic
 
 # Unit & integration tests for Phases 2A–4A:
 pytest -v tests_agentic --noconftest -o addopts=""

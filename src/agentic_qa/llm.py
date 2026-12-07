@@ -27,12 +27,13 @@ def build_gemini_llm(
     temperature: float | None = None,
 ) -> ChatGoogleGenerativeAI:
     """Create a ChatGoogleGenerativeAI instance configured for Phase 2A."""
+    api_key = get_gemini_api_key()
     chosen_model = (
         model_name or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
     ).strip()
     kwargs: dict[str, object] = {
         "model": chosen_model,
-        "google_api_key": get_gemini_api_key(),
+        "google_api_key": api_key,
         "timeout": 90,
         "max_retries": 4,
     }

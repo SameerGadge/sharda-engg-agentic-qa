@@ -47,13 +47,17 @@ def _collect_viewport_metrics(page: Page, width: int, height: int) -> ViewportMe
     )
 
 
-def explore_site(base_url: str) -> PageInventory:
+def explore_site(
+    base_url: str,
+    headed: bool = False,
+    slow_mo: int = 0,
+) -> PageInventory:
     """Deterministically inspect *base_url* with Playwright and return PageInventory."""
     console_errors: list[str] = []
     http_errors: list[str] = []
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = pw.chromium.launch(headless=not headed, slow_mo=slow_mo)
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.on(
@@ -200,7 +204,11 @@ def explore_site(base_url: str) -> PageInventory:
 
 def explorer_node(state: QAState) -> QAState:
     """LangGraph Explorer node: inspects target URL and writes inventory.json."""
-    inventory = explore_site(state["base_url"])
+    inventory = explore_site(
+        state["base_url"],
+        headed=bool(state.get("headed", False)),
+        slow_mo=int(state.get("slow_mo") or 0),
+    )
     out_dir = Path(state["output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     inventory_dict = inventory.model_dump()

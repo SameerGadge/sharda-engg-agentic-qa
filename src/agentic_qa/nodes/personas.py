@@ -32,13 +32,18 @@ PERSONA_CONFIGS = [
 ]
 
 
-def _simulate_persona_journey(base_url: str, cfg: dict) -> dict:
+def _simulate_persona_journey(
+    base_url: str,
+    cfg: dict,
+    headed: bool = False,
+    slow_mo: int = 0,
+) -> dict:
     """Execute a read-only browser journey for a persona (window.open stubbed)."""
     console_errors: list[str] = []
     vp = cfg["viewport"]
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = pw.chromium.launch(headless=not headed, slow_mo=slow_mo)
         try:
             page = browser.new_page(viewport=vp)
             page.add_init_script(
@@ -127,9 +132,16 @@ def personas_node(state: QAState) -> QAState:
     llm = build_gemini_llm(model_name=state.get("model_name"))
     structured_llm = llm.with_structured_output(PersonaResult)
 
+    headed = bool(state.get("headed", False))
+    slow_mo = int(state.get("slow_mo") or 0)
     results: list[PersonaResult] = []
     for cfg in PERSONA_CONFIGS:
-        obs = _simulate_persona_journey(state["base_url"], cfg)
+        obs = _simulate_persona_journey(
+            state["base_url"],
+            cfg,
+            headed=headed,
+            slow_mo=slow_mo,
+        )
         prompt = (
             "Evaluate this simulated customer journey on Sharda Engineering Works' website.\n"
             "Return a structured PersonaResult grounded strictly in the observed data.\n\n"

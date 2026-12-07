@@ -27,13 +27,18 @@ Inspect carefully for:
 Return a structured VisualReviewReport. Set `overall_status` to `"pass"` if layout/visual quality is clean, `"warnings"` for minor polish items, or `"issues_found"` for clear visual bugs."""
 
 
-def capture_review_screenshots(base_url: str, screenshots_dir: Path) -> list[tuple[str, Path]]:
+def capture_review_screenshots(
+    base_url: str,
+    screenshots_dir: Path,
+    headed: bool = False,
+    slow_mo: int = 0,
+) -> list[tuple[str, Path]]:
     """Capture desktop and mobile screenshots of *base_url*."""
     screenshots_dir.mkdir(parents=True, exist_ok=True)
     captured: list[tuple[str, Path]] = []
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = pw.chromium.launch(headless=not headed, slow_mo=slow_mo)
         try:
             # 1. Desktop full-page screenshot (scroll first so lazy images render)
             page = browser.new_page(viewport={"width": 1280, "height": 800})
@@ -107,7 +112,12 @@ def visual_reviewer_node(state: QAState) -> QAState:
     """LangGraph Multimodal Screenshot Reviewer node."""
     out_dir = Path(state["output_dir"])
     screenshots_dir = out_dir / "screenshots"
-    captured = capture_review_screenshots(state["base_url"], screenshots_dir)
+    captured = capture_review_screenshots(
+        state["base_url"],
+        screenshots_dir,
+        headed=bool(state.get("headed", False)),
+        slow_mo=int(state.get("slow_mo") or 0),
+    )
 
     content: list[dict[str, object]] = [{"type": "text", "text": VISUAL_REVIEW_PROMPT}]
     for label, path in captured:

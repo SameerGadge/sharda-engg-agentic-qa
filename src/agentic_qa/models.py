@@ -199,6 +199,9 @@ class QAState(TypedDict, total=False):
     output_dir: str
     model_name: str
     publish_issue: bool
+    stream_output: bool
+    headed: bool
+    slow_mo: int
     run_personas: bool
     heal_file: str | None
     create_draft_pr: bool

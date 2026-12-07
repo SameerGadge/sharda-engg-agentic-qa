@@ -9,10 +9,14 @@ from playwright.sync_api import sync_playwright
 from agentic_qa.models import A11yReport, A11yViolation, QAState
 
 
-def run_axe_scan(base_url: str) -> A11yReport:
+def run_axe_scan(
+    base_url: str,
+    headed: bool = False,
+    slow_mo: int = 0,
+) -> A11yReport:
     """Run axe-core accessibility scan on *base_url* excluding third-party iframes."""
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = pw.chromium.launch(headless=not headed, slow_mo=slow_mo)
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.goto(base_url, wait_until="load")
@@ -75,7 +79,11 @@ def _render_a11y_markdown(report: A11yReport) -> str:
 
 def a11y_node(state: QAState) -> QAState:
     """LangGraph A11y node: runs axe-core with iframes=False and writes a11y_report.{json,md}."""
-    report = run_axe_scan(state["base_url"])
+    report = run_axe_scan(
+        state["base_url"],
+        headed=bool(state.get("headed", False)),
+        slow_mo=int(state.get("slow_mo") or 0),
+    )
     out_dir = Path(state["output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     report_dict = report.model_dump()

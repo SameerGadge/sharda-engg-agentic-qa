@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import html
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from agentic_qa.nodes.executor import _parse_junit_xml
@@ -34,6 +35,85 @@ def _read_phase1_junit(junit_path: Path | None) -> dict[str, Any] | None:
     }
 
 
+def collect_agentic_failures(
+    execution: dict[str, Any] | None,
+    triage: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Merge Phase 2A execution failures with triage findings by test name."""
+    findings_by_name: dict[str, dict[str, Any]] = {}
+    for finding in (triage or {}).get("findings") or []:
+        name = str(finding.get("test_name") or "").strip()
+        if name:
+            findings_by_name[name] = finding
+
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for failure in (execution or {}).get("failures") or []:
+        name = str(failure.get("test_name") or "unknown").strip()
+        seen.add(name)
+        finding = findings_by_name.get(name) or findings_by_name.get(name.split("[", 1)[0]) or {}
+        if finding.get("test_name"):
+            seen.add(str(finding["test_name"]).strip())
+        merged.append(
+            {
+                "test_name": name,
+                "message": str(failure.get("message") or ""),
+                "classification": finding.get("classification"),
+                "severity": finding.get("severity"),
+                "root_cause": finding.get("root_cause"),
+            }
+        )
+
+    for name, finding in findings_by_name.items():
+        if name in seen or name.split("[", 1)[0] in {s.split("[", 1)[0] for s in seen}:
+            continue
+        merged.append(
+            {
+                "test_name": name,
+                "message": "",
+                "classification": finding.get("classification"),
+                "severity": finding.get("severity"),
+                "root_cause": finding.get("root_cause"),
+            }
+        )
+    return merged
+
+
+def _enrich_phase3_scenarios(
+    benchmark: dict[str, Any] | None,
+    p3_dir: Path,
+) -> dict[str, Any] | None:
+    """Attach Phase 1 and Phase 2A failure details per scenario from saved artifacts."""
+    if not benchmark:
+        return None
+    scenarios = benchmark.get("scenarios")
+    if not isinstance(scenarios, list):
+        return benchmark
+
+    enriched: list[dict[str, Any]] = []
+    for raw in scenarios:
+        s = dict(raw)
+        scen_dir = p3_dir / str(s.get("scenario_id") or "")
+
+        if not s.get("phase1_failures"):
+            junit_path = scen_dir / "phase1_junit.xml"
+            if junit_path.is_file():
+                _, _, _, _, _, p1_fails = _parse_junit_xml(junit_path)
+                s["phase1_failures"] = [
+                    {"test_name": f.test_name, "message": f.message} for f in p1_fails
+                ]
+
+        if not s.get("agentic_failures"):
+            scen_exec = _read_json_if_exists(scen_dir / "phase2a" / "execution.json")
+            scen_triage = _read_json_if_exists(scen_dir / "phase2a" / "triage.json")
+            if scen_exec or scen_triage:
+                s["agentic_failures"] = collect_agentic_failures(scen_exec, scen_triage)
+
+        enriched.append(s)
+
+    return {**benchmark, "scenarios": enriched}
+
+
 def build_dashboard_data(
     artifacts_dir: Path,
     phase1_junit: Path | None = None,
@@ -47,7 +127,9 @@ def build_dashboard_data(
     p2a_dir = artifacts_dir / "phase2a"
     phase2a_summary = _read_json_if_exists(p2a_dir / "summary.json")
     phase2a_plan = _read_json_if_exists(p2a_dir / "test_plan.json")
+    phase2a_execution = _read_json_if_exists(p2a_dir / "execution.json")
     phase2a_triage = _read_json_if_exists(p2a_dir / "triage.json")
+    phase2a_failures = collect_agentic_failures(phase2a_execution, phase2a_triage)
 
     p2b_dir = artifacts_dir / "phase2b"
     phase2b_summary = _read_json_if_exists(p2b_dir / "phase2b_summary.json")
@@ -56,7 +138,7 @@ def build_dashboard_data(
     personas_report = _read_json_if_exists(p2b_dir / "personas_report.json")
 
     p3_dir = artifacts_dir / "phase3"
-    benchmark = _read_json_if_exists(p3_dir / "benchmark_results.json")
+    benchmark = _enrich_phase3_scenarios(_read_json_if_exists(p3_dir / "benchmark_results.json"), p3_dir)
 
     history: list[dict[str, Any]] = []
     if previous_data_path and previous_data_path.is_file():
@@ -77,14 +159,23 @@ def build_dashboard_data(
     history.append(history_entry)
     history = history[-MAX_HISTORY_ENTRIES:]
 
+    target_site = (
+        (phase2a_summary or {}).get("base_url")
+        or (phase2b_summary or {}).get("base_url")
+        or "local fixtures / https://sharda-engg.in"
+    )
+    if str(target_site).startswith("http://127.0.0.1") or str(target_site).startswith("http://localhost"):
+        target_site = f"local fixtures ({target_site})"
+
     return {
         "generated_at": generated_at,
-        "target_site": "https://sharda-engg.in",
+        "target_site": target_site,
         "phase1": phase1,
         "phase2a": {
             "summary": phase2a_summary,
             "plan": phase2a_plan,
             "triage": phase2a_triage,
+            "failures": phase2a_failures,
         },
         "phase2b": {
             "summary": phase2b_summary,
@@ -115,12 +206,89 @@ def _status_tone(status: str | None) -> str:
     return "neutral"
 
 
+def _summarize_failure_message(text: str, limit: int = 240) -> str:
+    """Distill a verbose pytest/Playwright failure trace into a concise 1-2 line summary."""
+    raw = text.strip()
+    if not raw:
+        return ""
+
+    waiting_match = re.search(r"waiting for (locator\([^\n]+\))", raw)
+    # Drop verbose Playwright Aria snapshots and multi-line call logs after the first error headline
+    head = raw.split("Aria snapshot:", 1)[0]
+    if "Call log:" in head:
+        head = head.split("Call log:", 1)[0]
+
+    lines = [ln.strip() for ln in head.splitlines() if ln.strip()]
+    # Skip pytest's noisy "Skipping N identical trailing characters" line when a diff follows
+    filtered = [ln for ln in lines if not ln.startswith("Skipping ") and ln != "Use -v to get more diff"]
+    summary = " ".join(filtered or lines)
+
+    if waiting_match:
+        target = f"waiting for {waiting_match.group(1)}"
+        if target not in summary:
+            summary = f"{summary} — {target}" if summary else target
+
+    if len(summary) <= limit:
+        return summary
+    return summary[: limit - 1].rstrip() + "…"
+
+
+def _render_failure_list(
+    failures: list[dict[str, Any]],
+    *,
+    wide: bool = False,
+) -> str:
+    """Render failed test items with concise failure/triage details."""
+    items_html = ""
+    for f in failures:
+        name = html.escape(str(f.get("test_name") or "unknown"))
+        badges = ""
+        if f.get("classification"):
+            badges += f" {_badge(str(f['classification']), 'bad' if f['classification'] == 'real_bug' else 'warn')}"
+        if f.get("severity"):
+            badges += f" {_badge(str(f['severity']), 'neutral')}"
+        detail_parts = [
+            _summarize_failure_message(str(part))
+            for part in (f.get("root_cause"), f.get("message"))
+            if part and str(part).strip()
+        ]
+        detail_html = (
+            f"<div class='fail-msg'>{html.escape(' — '.join(detail_parts))}</div>"
+            if detail_parts
+            else ""
+        )
+        items_html += f"<li><code>{name}</code>{badges}{detail_html}</li>"
+    cls = "fail-list fail-list-wide" if wide else "fail-list"
+    return f'<ul class="{cls}">{items_html}</ul>'
+
+
+def _render_failure_details(
+    failures: list[dict[str, Any]],
+    summary_label: str,
+    *,
+    open_by_default: bool = False,
+    extra_class: str = "",
+) -> str:
+    """Render a collapsible list of failed tests and error/triage details."""
+    if not failures:
+        return ""
+    open_attr = " open" if open_by_default else ""
+    cls = f"fail-details {extra_class}".strip()
+    return (
+        f'<details class="{html.escape(cls)}"{open_attr}>'
+        f"<summary>{html.escape(summary_label)}</summary>"
+        f"{_render_failure_list(failures, wide=True)}"
+        "</details>"
+    )
+
+
 def render_dashboard_html(data: dict[str, Any]) -> str:
     """Render a self-contained static HTML dashboard from *data*."""
     p1 = data.get("phase1")
     p2a_sum = (data.get("phase2a") or {}).get("summary") or {}
     p2a_plan = (data.get("phase2a") or {}).get("plan") or {}
     p2a_triage = (data.get("phase2a") or {}).get("triage") or {}
+    p2a_failures = (data.get("phase2a") or {}).get("failures") or []
     p2b_sum = (data.get("phase2b") or {}).get("summary") or {}
     a11y = (data.get("phase2b") or {}).get("a11y") or {}
     visual = (data.get("phase2b") or {}).get("visual") or {}
@@ -131,6 +299,12 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
 
     p1_val = f"{p1['passed']}/{p1['total']}" if p1 else "No JUnit input"
     p1_tone = _status_tone(p1["status"]) if p1 else "neutral"
+    p1_failures = (p1 or {}).get("failures") or []
+    p1_fail_html = _render_failure_details(
+        p1_failures,
+        f"{len(p1_failures)} failed test{'s' if len(p1_failures) != 1 else ''}",
+        open_by_default=False,
+    )
 
     p2a_status = p2a_sum.get("overall_status", "not run")
     p2a_sub = (
@@ -154,16 +328,34 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     est_usd = p3_sum.get("estimated_paid_equivalent_usd", 0.0)
     latency = p3_sum.get("total_latency_seconds", 0.0)
 
-    # Benchmark scenario rows
+    # Benchmark scenario rows + full-width failure breakdown cards
     scenario_rows_html = ""
+    p3_failure_cards = ""
     for s in p3_scenarios:
         cat = s.get("category", "")
+        scen_id = str(s.get("scenario_id", ""))
         p1_cell = f"{s.get('phase1_passed', 0)}/{s.get('phase1_total', 0)}"
+        s_p1_fails = s.get("phase1_failures") or []
+        p1_pill = (
+            f' <button type="button" class="fail-pill no-print" '
+            f'data-scenario="{html.escape(scen_id)}" aria-expanded="false">'
+            f"{len(s_p1_fails)} failed ▾</button>"
+            if s_p1_fails
+            else ""
+        )
         new_a11y = ", ".join(s.get("new_a11y_violations") or []) or "none"
         ag_cell = (
             f"{s.get('agentic_status')} ({s.get('agentic_passed', 0)}/{s.get('agentic_total', 0)})"
             if s.get("agentic_ran")
             else "skipped"
+        )
+        s_ag_fails = s.get("agentic_failures") or []
+        ag_pill = (
+            f' <button type="button" class="fail-pill no-print" '
+            f'data-scenario="{html.escape(scen_id)}" aria-expanded="false">'
+            f"{len(s_ag_fails)} failed ▾</button>"
+            if s_ag_fails
+            else ""
         )
         comb = "Yes" if s.get("combined_detected") else "No"
         if s.get("heal_attempted"):
@@ -176,19 +368,58 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             heal_cell = "—"
         scenario_rows_html += (
             f'<tr data-category="{html.escape(cat)}">'
-            f"<td><code>{html.escape(str(s.get('scenario_id', '')))}</code></td>"
+            f"<td><code>{html.escape(scen_id)}</code></td>"
             f"<td>{_badge(cat, 'neutral')}</td>"
-            f"<td>{html.escape(p1_cell)}</td>"
+            f'<td class="nowrap-cell">{html.escape(p1_cell)}{p1_pill}</td>'
             f"<td><code>{html.escape(new_a11y)}</code></td>"
-            f"<td>{html.escape(ag_cell)}</td>"
+            f"<td>{html.escape(ag_cell)}{ag_pill}</td>"
             f"<td>{_badge(comb, 'ok' if (cat == 'baseline' and comb == 'No') or (cat != 'baseline' and comb == 'Yes') else 'bad')}</td>"
             f"<td>{heal_cell}</td>"
             f"<td>{s.get('total_tokens', 0):,}</td>"
             f"<td>{s.get('latency_seconds', 0)}s</td>"
             "</tr>\n"
         )
+        if s_p1_fails or s_ag_fails:
+            counts: list[str] = []
+            if s_p1_fails:
+                counts.append(f"{len(s_p1_fails)} Phase 1 failed")
+            if s_ag_fails:
+                counts.append(f"{len(s_ag_fails)} Agentic failed")
+            sub_lists = ""
+            if s_p1_fails:
+                sub_lists += (
+                    "<div class='p3-subhead'>Phase 1 Failures</div>"
+                    f"{_render_failure_list(s_p1_fails, wide=True)}"
+                )
+            if s_ag_fails:
+                sub_lists += (
+                    "<div class='p3-subhead'>Agentic Advisory Failures</div>"
+                    f"{_render_failure_list(s_ag_fails, wide=True)}"
+                )
+            p3_failure_cards += (
+                f'<details class="p3-scenario-fail" id="fail-{html.escape(scen_id)}" '
+                f'data-scenario="{html.escape(scen_id)}" data-category="{html.escape(cat)}">'
+                "<summary class='p3-scenario-fail-head'>"
+                f"<code>{html.escape(scen_id)}</code> "
+                f"{_badge(cat, 'neutral')} "
+                f"<span class='muted small'>{' · '.join(counts)}</span>"
+                "</summary>"
+                f"<div class='p3-scenario-body'>{sub_lists}</div>"
+                "</details>\n"
+            )
     if not scenario_rows_html:
         scenario_rows_html = '<tr><td colspan="9" class="muted">No Phase 3 benchmark results found.</td></tr>'
+    p3_failures_section_html = (
+        '<section class="card section" id="p3-failures-section">'
+        '<div class="section-head">'
+        "<h3>Phase 3 Failed Tests by Scenario</h3>"
+        '<button type="button" id="toggle-all-fails-btn" class="filter-btn no-print">Expand all</button>'
+        "</div>"
+        f"{p3_failure_cards}"
+        "</section>"
+        if p3_failure_cards
+        else ""
+    )
 
     # A11y violations list
     a11y_items_html = ""
@@ -219,7 +450,12 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     if not persona_items_html:
         persona_items_html = "<li class='muted'>Persona agents not run.</li>"
 
-    # Phase 2A planned cases
+    # Phase 2A planned cases & failed tests
+    p2a_fail_html = _render_failure_details(
+        p2a_failures,
+        f"Failed tests ({len(p2a_failures)})",
+        open_by_default=True,
+    )
     plan_items_html = ""
     for c in p2a_plan.get("cases") or []:
         plan_items_html += (
@@ -260,18 +496,58 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       --bg: #f6f8fb;
       --card: #ffffff;
       --text: #14213d;
+      --heading: #1b3154;
       --muted: #5c6b82;
       --line: #dde3ee;
       --accent: #e09f1f;
       --navy: #1b3154;
+      --header-bg: #1b3154;
+      --header-sub: #cbd5e1;
+      --th-bg: #f1f5f9;
+      --code-bg: #eef2f7;
+      --btn-bg: #ffffff;
+      --btn-fg: #1b3154;
+      --btn-active-bg: #1b3154;
+      --btn-active-fg: #ffffff;
       --ok-bg: #e6f6ec;
       --ok-fg: #146c38;
       --warn-bg: #fff5db;
       --warn-fg: #8a5800;
       --bad-bg: #fde8e8;
       --bad-fg: #9b1c1c;
+      --bad-border: #f5b5b5;
       --neu-bg: #eef2f7;
       --neu-fg: #334155;
+      --highlight-ring: rgba(27, 49, 84, 0.14);
+    }}
+    @media screen {{
+      :root[data-theme="dark"] {{
+        --bg: #0b1220;
+        --card: #111a2e;
+        --text: #e6edf7;
+        --heading: #e2e8f0;
+        --muted: #94a3b8;
+        --line: #23324d;
+        --navy: #93c5fd;
+        --header-bg: #16243f;
+        --header-sub: #cbd5e1;
+        --th-bg: #18253f;
+        --code-bg: #1c2b47;
+        --btn-bg: #17243d;
+        --btn-fg: #e2e8f0;
+        --btn-active-bg: #e09f1f;
+        --btn-active-fg: #0f172a;
+        --ok-bg: #123824;
+        --ok-fg: #6ee7b7;
+        --warn-bg: #3b2a0a;
+        --warn-fg: #fcd34d;
+        --bad-bg: #3b151a;
+        --bad-fg: #fca5a5;
+        --bad-border: #7f1d1d;
+        --neu-bg: #1e293b;
+        --neu-fg: #cbd5e1;
+        --highlight-ring: rgba(224, 159, 31, 0.28);
+      }}
     }}
     * {{ box-sizing: border-box; }}
     body {{
@@ -283,7 +559,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     }}
     .wrap {{ max-width: 1180px; margin: 0 auto; padding: 24px 16px 48px; }}
     header {{
-      background: var(--navy);
+      background: var(--header-bg);
       color: #fff;
       padding: 20px 24px;
       border-radius: 12px;
@@ -295,7 +571,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       gap: 12px;
     }}
     header h1 {{ margin: 0; font-size: 1.35rem; }}
-    header p {{ margin: 4px 0 0; color: #cbd5e1; font-size: 0.9rem; }}
+    header p {{ margin: 4px 0 0; color: var(--header-sub); font-size: 0.9rem; }}
     .grid {{
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
@@ -319,15 +595,16 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     .metric {{ font-size: 1.5rem; font-weight: 700; margin-bottom: 6px; }}
     .sub {{ font-size: 0.85rem; color: var(--muted); }}
     .section {{ margin-bottom: 20px; }}
-    .section h3 {{ margin: 0 0 12px; font-size: 1.05rem; color: var(--navy); }}
+    .section h3 {{ margin: 0 0 12px; font-size: 1.05rem; color: var(--heading); }}
     .two-col {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }}
     @media (max-width: 820px) {{ .two-col {{ grid-template-columns: 1fr; }} }}
     .table-scroll {{ overflow-x: auto; }}
     table {{ width: 100%; border-collapse: collapse; font-size: 0.9rem; }}
     th, td {{ text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }}
-    th {{ background: #f1f5f9; font-weight: 600; color: var(--navy); white-space: nowrap; }}
-    code {{ background: #eef2f7; padding: 2px 5px; border-radius: 4px; font-size: 0.84em; overflow-wrap: anywhere; }}
-    #benchmark-table td:first-child code {{ white-space: nowrap; overflow-wrap: normal; }}
+    th {{ background: var(--th-bg); font-weight: 600; color: var(--heading); white-space: nowrap; }}
+    code {{ background: var(--code-bg); padding: 2px 5px; border-radius: 4px; font-size: 0.84em; overflow-wrap: break-word; }}
+    #benchmark-table td:first-child code,
+    #benchmark-table td:nth-child(4) code {{ white-space: nowrap; }}
     .badge {{
       display: inline-block;
       padding: 2px 8px;
@@ -342,18 +619,183 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     .filters {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }}
     .filter-btn {{
       border: 1px solid var(--line);
-      background: #fff;
-      color: var(--navy);
+      background: var(--btn-bg);
+      color: var(--btn-fg);
       padding: 6px 12px;
       border-radius: 6px;
       cursor: pointer;
       font-weight: 600;
       font-size: 0.85rem;
     }}
-    .filter-btn.active {{ background: var(--navy); color: #fff; border-color: var(--navy); }}
+    .filter-btn.active {{ background: var(--btn-active-bg); color: var(--btn-active-fg); border-color: var(--btn-active-bg); }}
     ul.clean {{ margin: 0; padding-left: 18px; display: grid; gap: 8px; }}
     .muted {{ color: var(--muted); }}
     .small {{ font-size: 0.84rem; margin-top: 3px; }}
+    .fail-details {{ margin-top: 6px; font-size: 0.82rem; }}
+    .fail-details summary {{
+      cursor: pointer;
+      color: var(--bad-fg);
+      font-weight: 600;
+      user-select: none;
+    }}
+    .fail-list {{
+      margin: 6px 0 0;
+      padding-left: 16px;
+      display: grid;
+      gap: 6px;
+      max-width: 340px;
+    }}
+    .fail-list code {{ overflow-wrap: anywhere; }}
+    .fail-list-wide {{ max-width: none; gap: 6px; }}
+    .card > .fail-details {{ margin-bottom: 10px; }}
+    .card > .fail-details .fail-list {{ max-width: none; }}
+    .fail-list li {{ min-width: 0; }}
+    .fail-msg {{
+      color: var(--muted);
+      font-size: 0.78rem;
+      margin-top: 2px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }}
+    .nowrap-cell {{ white-space: nowrap; }}
+    .fail-pill {{
+      display: inline-flex;
+      align-items: center;
+      margin-left: 4px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--bad-border);
+      background: var(--bad-bg);
+      color: var(--bad-fg);
+      font-size: 0.74rem;
+      font-weight: 600;
+      cursor: pointer;
+      vertical-align: middle;
+    }}
+    .fail-pill:hover, .fail-pill[aria-expanded="true"] {{
+      background: var(--bad-fg);
+      color: var(--bg);
+      border-color: var(--bad-fg);
+    }}
+    .section-head {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }}
+    .section-head h3 {{ margin: 0; }}
+    .p3-scenario-fail {{
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+      break-inside: avoid;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }}
+    .p3-scenario-fail.highlight {{
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--highlight-ring);
+    }}
+    .p3-scenario-fail:last-child {{ margin-bottom: 0; }}
+    .p3-scenario-fail-head {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      list-style: none;
+    }}
+    .p3-scenario-fail-head::-webkit-details-marker {{ display: none; }}
+    .p3-scenario-fail-head::before {{
+      content: "▸";
+      color: var(--muted);
+      font-size: 0.85rem;
+      width: 12px;
+      display: inline-block;
+    }}
+    .p3-scenario-fail[open] > .p3-scenario-fail-head::before {{ content: "▾"; }}
+    .p3-scenario-body {{ margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }}
+    .p3-subhead {{
+      font-size: 0.76rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--heading);
+      margin-top: 6px;
+    }}
+    .p3-subhead:first-child {{ margin-top: 0; }}
+    .header-actions {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }}
+    .theme-btn {{
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.85rem;
+    }}
+    .theme-btn:hover {{ background: rgba(255, 255, 255, 0.2); }}
+    .pdf-btn {{
+      border: 1px solid rgba(255, 255, 255, 0.35);
+      background: var(--accent);
+      color: #14213d;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 0.85rem;
+    }}
+    .pdf-btn:hover {{ filter: brightness(1.06); }}
+    @page {{ size: A4; margin: 10mm; }}
+    @media print {{
+      :root, :root[data-theme="dark"] {{
+        --bg: #ffffff;
+        --card: #ffffff;
+        --text: #14213d;
+        --heading: #1b3154;
+        --muted: #5c6b82;
+        --line: #dde3ee;
+        --navy: #1b3154;
+        --header-bg: #1b3154;
+        --header-sub: #cbd5e1;
+        --th-bg: #f1f5f9;
+        --code-bg: #eef2f7;
+        --ok-bg: #e6f6ec;
+        --ok-fg: #146c38;
+        --warn-bg: #fff5db;
+        --warn-fg: #8a5800;
+        --bad-bg: #fde8e8;
+        --bad-fg: #9b1c1c;
+        --neu-bg: #eef2f7;
+        --neu-fg: #334155;
+      }}
+      * {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+      body {{ background: #fff; color: #14213d; font-size: 11px; line-height: 1.38; }}
+      .wrap {{ max-width: none; padding: 0; }}
+      header {{ padding: 12px 16px; margin-bottom: 12px; }}
+      header h1 {{ font-size: 1.15rem; }}
+      .grid {{
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        gap: 8px;
+        margin-bottom: 12px;
+      }}
+      .grid .card {{ padding: 10px; break-inside: avoid; }}
+      .grid .card h2 {{ font-size: 0.7rem; margin-bottom: 4px; }}
+      .metric {{ font-size: 1.05rem; margin-bottom: 3px; }}
+      .sub {{ font-size: 0.74rem; }}
+      .section {{ margin-bottom: 12px; }}
+      .card {{ padding: 12px; }}
+      .two-col {{ grid-template-columns: 1fr; gap: 12px; }}
+      .no-print, .filters {{ display: none !important; }}
+      .table-scroll {{ overflow: visible; }}
+      table {{ font-size: 0.76rem; }}
+      th, td {{ padding: 6px 6px; }}
+      #benchmark-table tr, .fail-list li, ul.clean li {{ break-inside: avoid; }}
+      .two-col .card {{ break-inside: avoid; }}
+    }}
   </style>
 </head>
 <body>
@@ -363,7 +805,11 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         <h1>Sharda Engineering Works — Agentic QA Dashboard</h1>
         <p>Target: {html.escape(str(data.get('target_site', '')))} · Generated: {html.escape(str(data.get('generated_at', '')))}</p>
       </div>
-      <div>{_badge('Phase 1–4A Static Report', 'neutral')}</div>
+      <div class="header-actions">
+        {_badge('Phase 1–4A Static Report', 'neutral')}
+        <button type="button" id="theme-toggle-btn" class="theme-btn no-print" aria-pressed="false">Dark mode</button>
+        <button type="button" id="save-pdf-btn" class="pdf-btn no-print">Save as PDF</button>
+      </div>
     </header>
 
     <section class="grid" aria-label="Pipeline Summary Metrics">
@@ -371,6 +817,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         <h2>Phase 1 CI Gate</h2>
         <div class="metric">{html.escape(p1_val)}</div>
         <div class="sub">{_badge(p1['status'] if p1 else 'offline', p1_tone)} Deterministic suite</div>
+        {p1_fail_html}
       </article>
       <article class="card">
         <h2>Phase 2A Advisory</h2>
@@ -424,6 +871,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       </div>
     </section>
 
+    {p3_failures_section_html}
+
     <div class="two-col section">
       <section class="card">
         <h3>Phase 2B Accessibility (<code>axe-core</code>, <code>iframes: false</code>)</h3>
@@ -440,6 +889,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       <section class="card">
         <h3>Phase 2A Advisory Plan &amp; Triage</h3>
         <p class="small">{html.escape(str(p2a_triage.get('summary') or 'No triage summary available.'))}</p>
+        {p2a_fail_html}
         <ul class="clean">{plan_items_html}</ul>
       </section>
       <section class="card">
@@ -465,8 +915,36 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
   </div>
   <script>
     (function () {{
-      var buttons = document.querySelectorAll('.filter-btn');
+      var themeBtn = document.getElementById('theme-toggle-btn');
+      var rootEl = document.documentElement;
+      function applyTheme(theme) {{
+        rootEl.setAttribute('data-theme', theme);
+        if (themeBtn) {{
+          var isDark = theme === 'dark';
+          themeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+          themeBtn.textContent = isDark ? 'Light mode' : 'Dark mode';
+        }}
+      }}
+      var initialTheme = 'light';
+      try {{
+        var savedTheme = localStorage.getItem('sharda_qa_theme');
+        if (savedTheme === 'dark' || savedTheme === 'light') {{
+          initialTheme = savedTheme;
+        }} else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {{
+          initialTheme = 'dark';
+        }}
+      }} catch (e) {{}}
+      applyTheme(initialTheme);
+      if (themeBtn) {{
+        themeBtn.addEventListener('click', function () {{
+          var nextTheme = rootEl.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+          applyTheme(nextTheme);
+          try {{ localStorage.setItem('sharda_qa_theme', nextTheme); }} catch (e) {{}}
+        }});
+      }}
+      var buttons = document.querySelectorAll('.filter-btn[data-filter]');
       var rows = document.querySelectorAll('#benchmark-table tbody tr[data-category]');
+      var failCards = document.querySelectorAll('.p3-scenario-fail[data-category]');
       buttons.forEach(function (btn) {{
         btn.addEventListener('click', function () {{
           buttons.forEach(function (b) {{ b.classList.remove('active'); }});
@@ -476,8 +954,85 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             var cat = row.getAttribute('data-category');
             row.style.display = (filter === 'all' || cat === filter) ? '' : 'none';
           }});
+          failCards.forEach(function (card) {{
+            var cat = card.getAttribute('data-category');
+            card.style.display = (filter === 'all' || cat === filter) ? '' : 'none';
+          }});
         }});
       }});
+      function syncPills(scen, isOpen) {{
+        document.querySelectorAll('.fail-pill[data-scenario="' + scen + '"]').forEach(function (p) {{
+          p.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        }});
+      }}
+      failCards.forEach(function (card) {{
+        card.addEventListener('toggle', function () {{
+          syncPills(card.getAttribute('data-scenario'), card.open);
+        }});
+      }});
+      document.querySelectorAll('.fail-pill[data-scenario]').forEach(function (pill) {{
+        pill.addEventListener('click', function () {{
+          var scen = pill.getAttribute('data-scenario');
+          var target = document.querySelector('.p3-scenario-fail[data-scenario="' + scen + '"]');
+          if (!target) return;
+          target.open = !target.open;
+          syncPills(scen, target.open);
+          if (target.open) {{
+            target.classList.add('highlight');
+            target.scrollIntoView({{ behavior: 'smooth', block: 'nearest' }});
+            setTimeout(function () {{ target.classList.remove('highlight'); }}, 1400);
+          }}
+        }});
+      }});
+      var toggleAllBtn = document.getElementById('toggle-all-fails-btn');
+      if (toggleAllBtn) {{
+        toggleAllBtn.addEventListener('click', function () {{
+          var anyClosed = Array.prototype.some.call(failCards, function (c) {{
+            return c.style.display !== 'none' && !c.open;
+          }});
+          failCards.forEach(function (c) {{
+            if (c.style.display !== 'none') {{
+              c.open = anyClosed;
+              syncPills(c.getAttribute('data-scenario'), anyClosed);
+            }}
+          }});
+          toggleAllBtn.textContent = anyClosed ? 'Collapse all' : 'Expand all';
+        }});
+      }}
+      var baseDocTitle = document.title;
+      var reopenedForPrint = [];
+      function formatPrintTimestamp() {{
+        var d = new Date();
+        function pad(n) {{ return String(n).padStart(2, '0'); }}
+        return (
+          d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+          '_' + pad(d.getHours()) + '-' + pad(d.getMinutes()) + '-' + pad(d.getSeconds())
+        );
+      }}
+      function prepareForPrint() {{
+        reopenedForPrint = [];
+        document.querySelectorAll('details.fail-details, details.p3-scenario-fail').forEach(function (d) {{
+          if (!d.open) {{
+            d.open = true;
+            reopenedForPrint.push(d);
+          }}
+        }});
+        document.title = 'Sharda_QA_Report_' + formatPrintTimestamp();
+      }}
+      function restoreAfterPrint() {{
+        reopenedForPrint.forEach(function (d) {{ d.open = false; }});
+        reopenedForPrint = [];
+        document.title = baseDocTitle;
+      }}
+      window.addEventListener('beforeprint', prepareForPrint);
+      window.addEventListener('afterprint', restoreAfterPrint);
+      var pdfBtn = document.getElementById('save-pdf-btn');
+      if (pdfBtn) {{
+        pdfBtn.addEventListener('click', function () {{
+          prepareForPrint();
+          window.print();
+        }});
+      }}
     }})();
   </script>
 </body>
@@ -485,12 +1040,44 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
 """
 
 
+def default_pdf_filename(now: datetime | None = None) -> str:
+    """Return a timestamped default PDF filename for versioned reports."""
+    ts = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    return f"qa_report_{ts}.pdf"
+
+
+def export_dashboard_pdf(html_path: Path, pdf_path: Path) -> Path:
+    """Render *html_path* to a PDF file at *pdf_path* using headless Chromium."""
+    from playwright.sync_api import sync_playwright
+
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(html_path.resolve().as_uri(), wait_until="load")
+            page.evaluate(
+                "() => document.querySelectorAll('details.fail-details, details.p3-scenario-fail').forEach(d => { d.open = true; })"
+            )
+            page.emulate_media(media="print")
+            page.pdf(
+                path=str(pdf_path),
+                format="A4",
+                print_background=True,
+                margin={"top": "10mm", "right": "10mm", "bottom": "10mm", "left": "10mm"},
+            )
+        finally:
+            browser.close()
+    return pdf_path
+
+
 def generate_dashboard(
     artifacts_dir: Path,
     output_dir: Path,
     phase1_junit: Path | None = None,
+    pdf_path: Path | None = None,
 ) -> Path:
-    """Build dashboard_data.json and index.html inside *output_dir*."""
+    """Build dashboard_data.json and index.html (and optional PDF) inside *output_dir*."""
     output_dir.mkdir(parents=True, exist_ok=True)
     data_path = output_dir / "dashboard_data.json"
     data = build_dashboard_data(
@@ -502,6 +1089,8 @@ def generate_dashboard(
 
     html_path = output_dir / "index.html"
     html_path.write_text(render_dashboard_html(data), encoding="utf-8")
+    if pdf_path is not None:
+        export_dashboard_pdf(html_path, pdf_path)
     return html_path
 
 
@@ -525,17 +1114,37 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional JUnit XML path from a Phase 1 pytest run.",
     )
+    parser.add_argument(
+        "--pdf",
+        action="store_true",
+        help="Also export the generated dashboard report as a timestamped PDF (<output-dir>/qa_report_<YYYYMMDD_HHMMSS>.pdf unless --pdf-path is set).",
+    )
+    parser.add_argument(
+        "--pdf-path",
+        default=None,
+        help="Optional output path for the exported PDF report (implies --pdf).",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    output_dir = Path(args.output_dir)
+    pdf_path: Path | None = None
+    if args.pdf_path:
+        pdf_path = Path(args.pdf_path)
+    elif args.pdf:
+        pdf_path = output_dir / default_pdf_filename()
+
     html_path = generate_dashboard(
         artifacts_dir=Path(args.artifacts_dir),
-        output_dir=Path(args.output_dir),
+        output_dir=output_dir,
         phase1_junit=Path(args.phase1_junit) if args.phase1_junit else None,
+        pdf_path=pdf_path,
     )
     print(f"Dashboard generated: {html_path}")
+    if pdf_path is not None:
+        print(f"PDF report generated: {pdf_path}")
     return 0
 
 
