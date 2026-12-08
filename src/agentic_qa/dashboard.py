@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import html
 import json
 from pathlib import Path
@@ -12,6 +12,19 @@ from agentic_qa.nodes.executor import _parse_junit_xml
 
 
 MAX_HISTORY_ENTRIES = 30
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _to_ist_timestamp(raw: str) -> str:
+    """Convert a stored 'YYYY-MM-DD HH:MM UTC' timestamp to IST; pass others through."""
+    text = str(raw or "").strip()
+    if text.endswith(" UTC"):
+        try:
+            dt = datetime.strptime(text, "%Y-%m-%d %H:%M UTC").replace(tzinfo=timezone.utc)
+            return dt.astimezone(IST).strftime("%Y-%m-%d %H:%M IST")
+        except ValueError:
+            return text
+    return text
 
 
 def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
@@ -120,7 +133,7 @@ def build_dashboard_data(
     previous_data_path: Path | None = None,
 ) -> dict[str, Any]:
     """Collect Phase 1, 2A, 2B, and 3 JSON artifacts into a unified dashboard payload."""
-    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    generated_at = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
 
     phase1 = _read_phase1_junit(phase1_junit)
 
@@ -140,15 +153,28 @@ def build_dashboard_data(
     p3_dir = artifacts_dir / "phase3"
     benchmark = _enrich_phase3_scenarios(_read_json_if_exists(p3_dir / "benchmark_results.json"), p3_dir)
 
+    target_site = (
+        (phase2a_summary or {}).get("base_url")
+        or (phase2b_summary or {}).get("base_url")
+        or "local fixtures / https://sharda-engg.in"
+    )
+    if str(target_site).startswith("http://127.0.0.1") or str(target_site).startswith("http://localhost"):
+        target_site = f"local fixtures ({target_site})"
+
     history: list[dict[str, Any]] = []
     if previous_data_path and previous_data_path.is_file():
         prev = _read_json_if_exists(previous_data_path) or {}
         if isinstance(prev.get("history"), list):
-            history = list(prev["history"])
+            for entry in prev["history"]:
+                normalized = dict(entry)
+                if normalized.get("timestamp"):
+                    normalized["timestamp"] = _to_ist_timestamp(str(normalized["timestamp"]))
+                history.append(normalized)
 
     bench_sum = (benchmark or {}).get("summary") or {}
     history_entry = {
         "timestamp": generated_at,
+        "target": target_site,
         "phase1": f"{phase1['passed']}/{phase1['total']}" if phase1 else "n/a",
         "phase2a_status": (phase2a_summary or {}).get("overall_status", "n/a"),
         "a11y_violations": (phase2b_summary or {}).get("a11y_violations_count"),
@@ -158,14 +184,6 @@ def build_dashboard_data(
     }
     history.append(history_entry)
     history = history[-MAX_HISTORY_ENTRIES:]
-
-    target_site = (
-        (phase2a_summary or {}).get("base_url")
-        or (phase2b_summary or {}).get("base_url")
-        or "local fixtures / https://sharda-engg.in"
-    )
-    if str(target_site).startswith("http://127.0.0.1") or str(target_site).startswith("http://localhost"):
-        target_site = f"local fixtures ({target_site})"
 
     return {
         "generated_at": generated_at,
@@ -332,17 +350,25 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     scenario_rows_html = ""
     p3_failure_cards = ""
     for s in p3_scenarios:
-        cat = s.get("category", "")
+        cat = str(s.get("category", ""))
+        is_baseline = cat == "baseline"
         scen_id = str(s.get("scenario_id", ""))
         p1_cell = f"{s.get('phase1_passed', 0)}/{s.get('phase1_total', 0)}"
         s_p1_fails = s.get("phase1_failures") or []
-        p1_pill = (
-            f' <button type="button" class="fail-pill no-print" '
-            f'data-scenario="{html.escape(scen_id)}" aria-expanded="false">'
-            f"{len(s_p1_fails)} failed ▾</button>"
-            if s_p1_fails
-            else ""
-        )
+        if s_p1_fails:
+            p1_pill_cls = "fail-pill-bad" if is_baseline else "fail-pill-ok"
+            p1_pill_lbl = (
+                f"{len(s_p1_fails)} failed ▾"
+                if is_baseline
+                else f"{len(s_p1_fails)} detected ▾"
+            )
+            p1_pill = (
+                f' <button type="button" class="fail-pill {p1_pill_cls} no-print" '
+                f'data-scenario="{html.escape(scen_id)}" aria-expanded="false">'
+                f"{p1_pill_lbl}</button>"
+            )
+        else:
+            p1_pill = ""
         new_a11y = ", ".join(s.get("new_a11y_violations") or []) or "none"
         ag_cell = (
             f"{s.get('agentic_status')} ({s.get('agentic_passed', 0)}/{s.get('agentic_total', 0)})"
@@ -350,13 +376,39 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             else "skipped"
         )
         s_ag_fails = s.get("agentic_failures") or []
-        ag_pill = (
-            f' <button type="button" class="fail-pill no-print" '
-            f'data-scenario="{html.escape(scen_id)}" aria-expanded="false">'
-            f"{len(s_ag_fails)} failed ▾</button>"
-            if s_ag_fails
-            else ""
-        )
+        ag_expected: list[dict[str, Any]] = []
+        ag_unexpected: list[dict[str, Any]] = []
+        for af in s_ag_fails:
+            cls_name = str(af.get("classification") or "")
+            if not is_baseline and cls_name in {"real_bug", "selector_drift"}:
+                ag_expected.append(af)
+            else:
+                ag_unexpected.append(af)
+        if s_ag_fails:
+            if is_baseline:
+                ag_pill_cls = "fail-pill-bad"
+                ag_pill_lbl = f"{len(s_ag_fails)} failed ▾"
+            elif ag_unexpected and not ag_expected:
+                ag_pill_cls = "fail-pill-warn"
+                ag_pill_lbl = (
+                    f"{len(ag_unexpected)} script error"
+                    f"{'s' if len(ag_unexpected) != 1 else ''} ▾"
+                )
+            elif ag_expected and not ag_unexpected:
+                ag_pill_cls = "fail-pill-ok"
+                ag_pill_lbl = f"{len(ag_expected)} detected ▾"
+            else:
+                ag_pill_cls = "fail-pill-warn"
+                ag_pill_lbl = (
+                    f"{len(ag_expected)} detected, {len(ag_unexpected)} script err ▾"
+                )
+            ag_pill = (
+                f' <button type="button" class="fail-pill {ag_pill_cls} no-print" '
+                f'data-scenario="{html.escape(scen_id)}" aria-expanded="false">'
+                f"{ag_pill_lbl}</button>"
+            )
+        else:
+            ag_pill = ""
         comb = "Yes" if s.get("combined_detected") else "No"
         if s.get("heal_attempted"):
             heal_cell = (
@@ -380,29 +432,72 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             "</tr>\n"
         )
         if s_p1_fails or s_ag_fails:
-            counts: list[str] = []
-            if s_p1_fails:
-                counts.append(f"{len(s_p1_fails)} Phase 1 failed")
-            if s_ag_fails:
-                counts.append(f"{len(s_ag_fails)} Agentic failed")
+            summary_badges: list[str] = []
             sub_lists = ""
             if s_p1_fails:
-                sub_lists += (
-                    "<div class='p3-subhead'>Phase 1 Failures</div>"
-                    f"{_render_failure_list(s_p1_fails, wide=True)}"
+                if is_baseline:
+                    summary_badges.append(
+                        _badge(
+                            f"{len(s_p1_fails)} Phase 1 false positive{'s' if len(s_p1_fails) != 1 else ''}",
+                            "bad",
+                        )
+                    )
+                    sub_lists += (
+                        "<div class='p3-subhead p3-subhead-bad'>Phase 1 Unexpected Failures (False Positive)</div>"
+                        f"{_render_failure_list(s_p1_fails, wide=True)}"
+                    )
+                else:
+                    summary_badges.append(
+                        _badge(
+                            f"{len(s_p1_fails)} Phase 1 expected detection{'s' if len(s_p1_fails) != 1 else ''}",
+                            "ok",
+                        )
+                    )
+                    sub_lists += (
+                        "<div class='p3-subhead p3-subhead-ok'>Phase 1 Expected Detections (Fault Caught)</div>"
+                        f"{_render_failure_list(s_p1_fails, wide=True)}"
+                    )
+            if ag_expected:
+                summary_badges.append(
+                    _badge(
+                        f"{len(ag_expected)} Agentic expected detection{'s' if len(ag_expected) != 1 else ''}",
+                        "ok",
+                    )
                 )
-            if s_ag_fails:
                 sub_lists += (
-                    "<div class='p3-subhead'>Agentic Advisory Failures</div>"
-                    f"{_render_failure_list(s_ag_fails, wide=True)}"
+                    "<div class='p3-subhead p3-subhead-ok'>Agentic Expected Detections</div>"
+                    f"{_render_failure_list(ag_expected, wide=True)}"
                 )
+            if ag_unexpected:
+                if is_baseline:
+                    summary_badges.append(
+                        _badge(
+                            f"{len(ag_unexpected)} Agentic false positive{'s' if len(ag_unexpected) != 1 else ''}",
+                            "bad",
+                        )
+                    )
+                    sub_lists += (
+                        "<div class='p3-subhead p3-subhead-bad'>Agentic Unexpected Failures (False Positive)</div>"
+                        f"{_render_failure_list(ag_unexpected, wide=True)}"
+                    )
+                else:
+                    summary_badges.append(
+                        _badge(
+                            f"{len(ag_unexpected)} Agentic script error{'s' if len(ag_unexpected) != 1 else ''}",
+                            "warn",
+                        )
+                    )
+                    sub_lists += (
+                        "<div class='p3-subhead p3-subhead-warn'>Agentic Script Errors (Unexpected)</div>"
+                        f"{_render_failure_list(ag_unexpected, wide=True)}"
+                    )
             p3_failure_cards += (
                 f'<details class="p3-scenario-fail" id="fail-{html.escape(scen_id)}" '
                 f'data-scenario="{html.escape(scen_id)}" data-category="{html.escape(cat)}">'
                 "<summary class='p3-scenario-fail-head'>"
                 f"<code>{html.escape(scen_id)}</code> "
                 f"{_badge(cat, 'neutral')} "
-                f"<span class='muted small'>{' · '.join(counts)}</span>"
+                f"{' '.join(summary_badges)}"
                 "</summary>"
                 f"<div class='p3-scenario-body'>{sub_lists}</div>"
                 "</details>\n"
@@ -412,9 +507,10 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     p3_failures_section_html = (
         '<section class="card section" id="p3-failures-section">'
         '<div class="section-head">'
-        "<h3>Phase 3 Failed Tests by Scenario</h3>"
+        "<h3>Phase 3 Scenario Breakdown (Expected Detections vs. Script Errors)</h3>"
         '<button type="button" id="toggle-all-fails-btn" class="filter-btn no-print">Expand all</button>'
         "</div>"
+        '<p class="small muted" style="margin: 0 0 12px;">In bug and selector-drift scenarios, failing tests confirm the injected fault was caught (expected detections). Baseline failures and script errors indicate real test issues.</p>'
         f"{p3_failure_cards}"
         "</section>"
         if p3_failure_cards
@@ -473,9 +569,12 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     for h in reversed(data.get("history") or []):
         det_str = _pct(h.get("detection_rate"))
         heal_str = _pct(h.get("healing_accuracy"))
+        ts_str = _to_ist_timestamp(str(h.get("timestamp", "")))
+        target_str = str(h.get("target") or "—")
         history_rows_html += (
             "<tr>"
-            f"<td>{html.escape(str(h.get('timestamp', '')))}</td>"
+            f"<td>{html.escape(ts_str)}</td>"
+            f"<td><code>{html.escape(target_str)}</code></td>"
             f"<td>{html.escape(str(h.get('phase1', 'n/a')))}</td>"
             f"<td>{html.escape(str(h.get('phase2a_status', 'n/a')))}</td>"
             f"<td>{html.escape(str(h.get('a11y_violations') if h.get('a11y_violations') is not None else 'n/a'))}</td>"
@@ -511,8 +610,10 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       --btn-active-fg: #ffffff;
       --ok-bg: #e6f6ec;
       --ok-fg: #146c38;
+      --ok-border: #9ae6b4;
       --warn-bg: #fff5db;
       --warn-fg: #8a5800;
+      --warn-border: #f3d078;
       --bad-bg: #fde8e8;
       --bad-fg: #9b1c1c;
       --bad-border: #f5b5b5;
@@ -539,8 +640,10 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         --btn-active-fg: #0f172a;
         --ok-bg: #123824;
         --ok-fg: #6ee7b7;
+        --ok-border: #166534;
         --warn-bg: #3b2a0a;
         --warn-fg: #fcd34d;
+        --warn-border: #854d0e;
         --bad-bg: #3b151a;
         --bad-fg: #fca5a5;
         --bad-border: #7f1d1d;
@@ -677,6 +780,26 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       color: var(--bg);
       border-color: var(--bad-fg);
     }}
+    .fail-pill-ok {{
+      border-color: var(--ok-border);
+      background: var(--ok-bg);
+      color: var(--ok-fg);
+    }}
+    .fail-pill-ok:hover, .fail-pill-ok[aria-expanded="true"] {{
+      background: var(--ok-fg);
+      color: var(--bg);
+      border-color: var(--ok-fg);
+    }}
+    .fail-pill-warn {{
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+    }}
+    .fail-pill-warn:hover, .fail-pill-warn[aria-expanded="true"] {{
+      background: var(--warn-fg);
+      color: var(--bg);
+      border-color: var(--warn-fg);
+    }}
     .section-head {{
       display: flex;
       flex-wrap: wrap;
@@ -726,6 +849,9 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       margin-top: 6px;
     }}
     .p3-subhead:first-child {{ margin-top: 0; }}
+    .p3-subhead-ok {{ color: var(--ok-fg); }}
+    .p3-subhead-warn {{ color: var(--warn-fg); }}
+    .p3-subhead-bad {{ color: var(--bad-fg); }}
     .header-actions {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }}
     .theme-btn {{
       border: 1px solid rgba(255, 255, 255, 0.28);
@@ -841,7 +967,26 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       </article>
     </section>
 
-    <section class="card section">
+    <section class="card section" id="phase2a-section">
+      <h3>Phase 2A Advisory Plan &amp; Triage</h3>
+      <p class="small">{html.escape(str(p2a_triage.get('summary') or 'No triage summary available.'))}</p>
+      {p2a_fail_html}
+      <ul class="clean">{plan_items_html}</ul>
+    </section>
+
+    <div class="two-col section" id="phase2b-section">
+      <section class="card">
+        <h3>Phase 2B Accessibility (<code>axe-core</code>, <code>iframes: false</code>)</h3>
+        <ul class="clean">{a11y_items_html}</ul>
+      </section>
+      <section class="card">
+        <h3>Phase 2B Personas &amp; Visual Summary</h3>
+        <p class="small">{html.escape(str(visual.get('summary') or 'Visual review not run.'))}</p>
+        <ul class="clean">{persona_items_html}</ul>
+      </section>
+    </div>
+
+    <section class="card section" id="phase3-section">
       <h3>Phase 3 Bug-Injection Benchmark</h3>
       <div class="filters" role="group" aria-label="Filter scenarios by category">
         <button class="filter-btn active" data-filter="all">All ({len(p3_scenarios)})</button>
@@ -873,45 +1018,26 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
 
     {p3_failures_section_html}
 
-    <div class="two-col section">
-      <section class="card">
-        <h3>Phase 2B Accessibility (<code>axe-core</code>, <code>iframes: false</code>)</h3>
-        <ul class="clean">{a11y_items_html}</ul>
-      </section>
-      <section class="card">
-        <h3>Phase 2B Personas &amp; Visual Summary</h3>
-        <p class="small">{html.escape(str(visual.get('summary') or 'Visual review not run.'))}</p>
-        <ul class="clean">{persona_items_html}</ul>
-      </section>
-    </div>
-
-    <div class="two-col section">
-      <section class="card">
-        <h3>Phase 2A Advisory Plan &amp; Triage</h3>
-        <p class="small">{html.escape(str(p2a_triage.get('summary') or 'No triage summary available.'))}</p>
-        {p2a_fail_html}
-        <ul class="clean">{plan_items_html}</ul>
-      </section>
-      <section class="card">
-        <h3>Recent Run History</h3>
-        <div class="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Time (UTC)</th>
-                <th>Phase 1</th>
-                <th>P2A</th>
-                <th>a11y</th>
-                <th>Visual</th>
-                <th>Detect</th>
-                <th>Heal</th>
-              </tr>
-            </thead>
-            <tbody>{history_rows_html}</tbody>
-          </table>
-        </div>
-      </section>
-    </div>
+    <section class="card section" id="history-section">
+      <h3>Recent Run History</h3>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Time (IST)</th>
+              <th>Target</th>
+              <th>Phase 1</th>
+              <th>P2A</th>
+              <th>a11y</th>
+              <th>Visual</th>
+              <th>Detect</th>
+              <th>Heal</th>
+            </tr>
+          </thead>
+          <tbody>{history_rows_html}</tbody>
+        </table>
+      </div>
+    </section>
   </div>
   <script>
     (function () {{

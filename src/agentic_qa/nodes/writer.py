@@ -24,11 +24,81 @@ Strict Requirements:
    };
    \"\"\")
    ```
-   NEVER pass an arrow function `() => { ... }` to `add_init_script` (it will not execute).
+   NEVER pass an arrow function `() => { ... }` to `add_init_script` (it will not execute), and ALWAYS read and assert `window.__openedWindows` in the same test.
 5. Never click external `tel:`, `wa.me`, or Google Maps links, and never send live requests to external services.
-6. Use deterministic Playwright Python snake_case assertions ONLY (`expect(loc).to_be_visible()`, `to_be_hidden()`, `to_have_attribute()`, `to_have_text()`, `to_contain_text()`, `to_have_count()`, `to_be_enabled()`). NEVER use JS camelCase like `toBeVisible` or `toHaveAttribute` or mixed `toHave_attribute`.
-7. Use no `time.sleep`, and keep test names prefixed with `test_advisory_`.
-8. Only use selectors grounded in the provided PageInventory and TestPlan."""
+6. Use deterministic Playwright Python snake_case assertions ONLY (`expect(loc).to_be_visible()`, `to_be_hidden()`, `to_have_attribute()`, `to_have_text()`, `to_contain_text()`, `to_have_count()`, `to_be_enabled()`). NEVER use JS camelCase like `toBeVisible` or `toHaveAttribute` or mixed `toHave_count`.
+7. NEVER pass a `lambda` or callable to `expect(...).to_have_attribute(...)` — Playwright expects a `str` or compiled regex. To inspect arbitrary attribute values, call `loc.get_attribute("...")` and use a Python `assert`.
+8. Every `test_advisory_*` function MUST contain at least one `assert` or `expect(...)` check.
+9. For keyboard focus checks in `<header>`, remember `<a class="brand">` precedes `<nav>` links in tab order—focus the target element directly (`loc.focus(); expect(loc).to_be_focused()`) or press `Tab` in a bounded loop rather than assuming a single `Tab` from `body` hits `header nav a`.
+10. Use no `time.sleep`, and keep test names prefixed with `test_advisory_`.
+11. Only use selectors grounded in the provided PageInventory and TestPlan."""
+
+_PW_CAMEL_METHOD_RE = re.compile(r"\.(not_)?to([A-Z][A-Za-z0-9_]*)\(")
+
+
+def _normalize_playwright_assertions(code: str) -> str:
+    """Rewrite camelCase or mixed-case Playwright expect() methods to snake_case."""
+
+    def _repl(match: re.Match[str]) -> str:
+        neg = match.group(1) or ""
+        suffix = match.group(2)
+        snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", suffix)
+        snake = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", snake).lower()
+        snake = re.sub(r"_+", "_", snake).strip("_")
+        return f".{neg}to_{snake}("
+
+    return _PW_CAMEL_METHOD_RE.sub(_repl, code)
+
+
+def _find_script_issues(code: str) -> list[str]:
+    """Return a list of syntax or static Playwright API issues in *code*."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return [f"SyntaxError: {exc}"]
+
+    issues: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            method = node.func.attr
+            if method.startswith(("to_", "not_to_")) and any(
+                isinstance(arg, ast.Lambda) for arg in node.args
+            ):
+                issues.append(
+                    f"Line {node.lineno}: Do not pass a lambda to `{method}()`; "
+                    "fetch the value via `.get_attribute(...)` / `.inner_text()` and assert in Python."
+                )
+
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_advisory_"):
+            has_assertion = False
+            stubs_window_open = False
+            reads_opened_windows = False
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Assert):
+                    has_assertion = True
+                elif (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "expect"
+                ):
+                    has_assertion = True
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    if "__openedWindows" in sub.value:
+                        if "window.__openedWindows = []" in sub.value:
+                            stubs_window_open = True
+                        else:
+                            reads_opened_windows = True
+            if not has_assertion:
+                issues.append(
+                    f"`{node.name}` has no `assert` or `expect(...)` check."
+                )
+            if stubs_window_open and not reads_opened_windows:
+                issues.append(
+                    f"`{node.name}` stubs `window.open` (`window.__openedWindows`) "
+                    "without asserting the captured `window.__openedWindows` entries."
+                )
+
+    return issues
 
 
 def _strip_code_fences(raw: str) -> str:
@@ -51,7 +121,7 @@ def _extract_message_text(response: object) -> str:
 
 
 def writer_node(state: QAState) -> QAState:
-    """LangGraph Writer node: generates and syntax-validates pytest-playwright code."""
+    """LangGraph Writer node: generates, normalizes, and validates pytest-playwright code."""
     llm = build_gemini_llm(model_name=state.get("model_name"))
 
     prompt = (
@@ -60,18 +130,23 @@ def writer_node(state: QAState) -> QAState:
         f"PageInventory:\n```json\n{json.dumps(state['inventory'], indent=2)}\n```"
     )
 
-    code = _strip_code_fences(_extract_message_text(llm.invoke(prompt)))
+    code = _normalize_playwright_assertions(
+        _strip_code_fences(_extract_message_text(llm.invoke(prompt)))
+    )
 
-    # Validate Python syntax via ast.parse; allow 1 automated repair pass on SyntaxError
-    try:
-        ast.parse(code)
-    except SyntaxError as exc:
+    issues = _find_script_issues(code)
+    if issues:
+        issue_bullets = "\n".join(f"- {issue}" for issue in issues)
         repair_prompt = (
-            f"The Python file you generated failed `ast.parse` with SyntaxError: {exc}.\n"
-            f"Fix the syntax error and return ONLY valid Python code.\n\n"
+            f"The generated pytest-playwright file has the following issue(s):\n"
+            f"{issue_bullets}\n\n"
+            f"Fix all listed issues, obey all Playwright Python snake_case rules, "
+            f"and return ONLY valid Python code.\n\n"
             f"```python\n{code}\n```"
         )
-        code = _strip_code_fences(_extract_message_text(llm.invoke(repair_prompt)))
+        code = _normalize_playwright_assertions(
+            _strip_code_fences(_extract_message_text(llm.invoke(repair_prompt)))
+        )
         ast.parse(code)
 
     out_dir = Path(state["output_dir"])

@@ -267,3 +267,75 @@ def test_build_gemini_llm_loads_dotenv_before_resolving_model(monkeypatch) -> No
     mock_chat.assert_called_once()
     assert mock_chat.call_args.kwargs["model"] == "gemini-custom-from-dotenv"
     assert mock_chat.call_args.kwargs["google_api_key"] == "test-key"
+
+
+def test_writer_sanitizer_normalizes_camel_case_and_repairs_lambda(tmp_path: Path) -> None:
+    from agentic_qa.nodes.writer import (
+        _find_script_issues,
+        _normalize_playwright_assertions,
+        writer_node,
+    )
+
+    normalized = _normalize_playwright_assertions(
+        "expect(loc).toHave_count(3)\nexpect(loc).toBeVisible()\nexpect(loc).not_toHaveText('x')"
+    )
+    assert "to_have_count(3)" in normalized
+    assert "to_be_visible()" in normalized
+    assert "not_to_have_text('x')" in normalized
+
+    bad_code = (
+        "from playwright.sync_api import Page, expect\n"
+        "def test_advisory_imgs(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        "    expect(page.locator('img').first).to_have_attribute('alt', lambda v: v is not None)\n"
+    )
+    issues = _find_script_issues(bad_code)
+    assert any("lambda" in msg for msg in issues)
+
+    hollow_wa = (
+        "from playwright.sync_api import Page\n"
+        "def test_advisory_wa(page: Page, base_url: str) -> None:\n"
+        "    page.add_init_script('window.__openedWindows = [];')\n"
+        "    page.goto(base_url, wait_until='load')\n"
+    )
+    hollow_issues = _find_script_issues(hollow_wa)
+    assert any("has no `assert`" in msg for msg in hollow_issues)
+    assert any("__openedWindows" in msg for msg in hollow_issues)
+
+    repaired_code = (
+        "from playwright.sync_api import Page\n"
+        "def test_advisory_imgs(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        "    assert page.locator('img').first.get_attribute('alt') is not None\n"
+    )
+    calls = iter([SimpleNamespace(content=bad_code), SimpleNamespace(content=repaired_code)])
+    fake_llm = SimpleNamespace(invoke=lambda _prompt: next(calls))
+    with patch("agentic_qa.nodes.writer.build_gemini_llm", return_value=fake_llm):
+        out = writer_node(
+            {
+                "output_dir": str(tmp_path),
+                "plan": {"target_url": "http://127.0.0.1:8000", "summary": "s", "cases": []},
+                "inventory": {},
+            }
+        )
+    assert "get_attribute('alt')" in out["generated_test_code"]
+
+
+def test_quiet_http_server_suppresses_broken_pipe_only(capsys) -> None:
+    from http.server import ThreadingHTTPServer
+    from agentic_qa.server import _QuietThreadingHTTPServer
+
+    srv = _QuietThreadingHTTPServer.__new__(_QuietThreadingHTTPServer)
+    try:
+        raise BrokenPipeError("client aborted")
+    except BrokenPipeError:
+        srv.handle_error(None, ("127.0.0.1", 12345))
+    captured = capsys.readouterr()
+    assert captured.err == ""
+
+    with patch.object(ThreadingHTTPServer, "handle_error") as mock_super:
+        try:
+            raise RuntimeError("unexpected")
+        except RuntimeError:
+            srv.handle_error(None, ("127.0.0.1", 12345))
+        mock_super.assert_called_once()

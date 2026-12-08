@@ -5,6 +5,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+import sys
 import threading
 from typing import Iterator
 from urllib.parse import urlparse
@@ -20,6 +21,16 @@ FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
 class _QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
+
+
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that ignores client-disconnect socket errors."""
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -56,7 +67,7 @@ def base_url(request: pytest.FixtureRequest) -> Iterator[str]:
         )
 
     handler = partial(_QuietHandler, directory=str(FIXTURES_DIR))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

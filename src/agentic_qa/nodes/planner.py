@@ -11,7 +11,7 @@ Phase 1 deterministic suite already covers:
 1. Title, meta description, canonical URL.
 2. Header nav anchor names/hrefs and existence of all #anchor targets.
 3. Mobile menu toggle (aria-expanded, .open) and no horizontal overflow at 375px.
-4. Enquiry form empty/whitespace name & phone rejection (#form-error) and exact WhatsApp URL/message format.
+4. Enquiry form empty/whitespace/invalid name & phone rejection (#form-error), aria-invalid/aria-describedby attributes, and +91 XXXXX XXXXX WhatsApp URL/message normalization.
 5. tel: and wa.me link href/target/rel attributes.
 6. First-party image/video/poster loading and zero first-party console/HTTP errors.
 """

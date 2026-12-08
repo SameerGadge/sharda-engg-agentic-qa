@@ -280,9 +280,131 @@ def test_dashboard_renders_failed_tests_for_phase1_phase2a_and_phase3(tmp_path: 
     assert ':root[data-theme="dark"]' in html_text
     assert "@media print" in html_text
     assert "Sharda_QA_Report_" in html_text
-    assert "Phase 3 Failed Tests by Scenario" in html_text
-    assert 'class="fail-pill no-print"' in html_text
+    assert "Phase 3 Scenario Breakdown (Expected Detections vs. Script Errors)" in html_text
+    assert 'class="fail-pill fail-pill-ok no-print"' in html_text
+    assert "1 detected ▾" in html_text
+    assert "Phase 1 Expected Detections (Fault Caught)" in html_text
+    assert "Agentic Expected Detections" in html_text
     assert 'class="p3-scenario-fail"' in html_text
+
+
+def test_dashboard_distinguishes_script_errors_and_baseline_false_positives(tmp_path: Path) -> None:
+    artifacts_root = tmp_path / "artifacts"
+    (artifacts_root / "phase3").mkdir(parents=True, exist_ok=True)
+    (artifacts_root / "phase3" / "benchmark_results.json").write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "detection_rate_combined": 1.0,
+                    "false_positive_rate_phase1": 1.0,
+                    "false_positive_rate_agentic": 0.0,
+                    "healing_accuracy": 1.0,
+                },
+                "scenarios": [
+                    {
+                        "scenario_id": "baseline",
+                        "category": "baseline",
+                        "phase1_passed": 15,
+                        "phase1_total": 16,
+                        "new_a11y_violations": [],
+                        "agentic_ran": True,
+                        "agentic_status": "healthy",
+                        "agentic_passed": 5,
+                        "agentic_total": 5,
+                        "combined_detected": False,
+                        "heal_attempted": False,
+                        "phase1_failures": [
+                            {"test_name": "test_flaky_nav[chromium]", "message": "Timeout"}
+                        ],
+                        "agentic_failures": [],
+                    },
+                    {
+                        "scenario_id": "broken_image_path",
+                        "category": "bug",
+                        "phase1_passed": 15,
+                        "phase1_total": 16,
+                        "new_a11y_violations": [],
+                        "agentic_ran": True,
+                        "agentic_status": "issues_found",
+                        "agentic_passed": 3,
+                        "agentic_total": 5,
+                        "combined_detected": True,
+                        "heal_attempted": False,
+                        "phase1_failures": [
+                            {"test_name": "test_assets[chromium]", "message": "naturalWidth=0"}
+                        ],
+                        "agentic_failures": [
+                            {
+                                "test_name": "test_advisory_bad[chromium]",
+                                "message": "AttributeError: toHave_count",
+                                "classification": "test_flaky_or_broken_script",
+                                "severity": "low",
+                                "root_cause": "Wrong Playwright method casing.",
+                            }
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "dashboard"
+    html_text = dashboard.generate_dashboard(artifacts_root, out_dir).read_text(encoding="utf-8")
+
+    assert 'class="fail-pill fail-pill-bad no-print"' in html_text
+    assert 'class="fail-pill fail-pill-warn no-print"' in html_text
+    assert 'class="fail-pill fail-pill-ok no-print"' in html_text
+    assert "1 script error ▾" in html_text
+    assert "Phase 1 Unexpected Failures (False Positive)" in html_text
+    assert "Agentic Script Errors (Unexpected)" in html_text
+
+
+def test_dashboard_uses_ist_history_targets_and_ascending_phase_order(tmp_path: Path) -> None:
+    artifacts_root = _write_sample_artifacts(tmp_path / "artifacts")
+    out_dir = tmp_path / "dashboard"
+    data_path = out_dir / "dashboard_data.json"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    data_path.write_text(
+        json.dumps(
+            {
+                "history": [
+                    {
+                        "timestamp": "2026-12-08 19:46 UTC",
+                        "phase1": "16/16",
+                        "phase2a_status": "healthy",
+                        "a11y_violations": 2,
+                        "visual_status": "warnings",
+                        "detection_rate": 1.0,
+                        "healing_accuracy": 1.0,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    html_path = dashboard.generate_dashboard(artifacts_root, out_dir)
+    html_text = html_path.read_text(encoding="utf-8")
+    data = json.loads(data_path.read_text(encoding="utf-8"))
+
+    assert data["generated_at"].endswith("IST")
+    # 19:46 UTC converts to 01:16 IST (+05:30 next day)
+    assert data["history"][0]["timestamp"] == "2026-12-09 01:16 IST"
+    assert data["history"][1]["timestamp"].endswith("IST")
+    assert data["history"][1]["target"] == "local fixtures / https://sharda-engg.in"
+
+    assert "Time (IST)" in html_text
+    assert "<th>Target</th>" in html_text
+    assert "2026-12-09 01:16 IST" in html_text
+    assert "<td><code>—</code></td>" in html_text
+
+    # Sections appear in ascending phase order: Phase 2A -> Phase 2B -> Phase 3 -> History
+    idx_p2a = html_text.index('id="phase2a-section"')
+    idx_p2b = html_text.index('id="phase2b-section"')
+    idx_p3 = html_text.index('id="phase3-section"')
+    idx_hist = html_text.index('id="history-section"')
+    assert idx_p2a < idx_p2b < idx_p3 < idx_hist
 
 
 def test_dashboard_cli_exports_pdf_report(tmp_path: Path) -> None:
