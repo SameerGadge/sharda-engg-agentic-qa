@@ -185,6 +185,7 @@ p { margin: 0 0 1em; }
 }
 .enquiry input:focus, .enquiry select:focus, .enquiry textarea:focus { outline: 2px solid var(--amber); border-color: var(--amber); }
 .form-error { color: #b42318; font-weight: 600; }
+.enquiry input[aria-invalid="true"] { border-color: #b42318; outline-color: #b42318; }
 
 /* Footer */
 .site-footer { background: var(--navy-dark); color: #c9d5e4; padding: 32px 0; }

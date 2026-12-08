@@ -275,8 +275,8 @@
       <form class="enquiry" id="enquiry-form" novalidate>
         <h3>Send an enquiry</h3>
         <p class="small">This opens WhatsApp with your details filled in. Nothing is stored on this website.</p>
-        <label>Your name<input name="name" required autocomplete="name"></label>
-        <label>Phone<input name="phone" type="tel" required autocomplete="tel" inputmode="tel"></label>
+        <label>Your name<input name="name" required autocomplete="name" maxlength="60" aria-describedby="form-error"></label>
+        <label>Phone (mobile)<input name="phone" type="tel" required autocomplete="tel" inputmode="tel" maxlength="20" placeholder="98765 43210" aria-describedby="form-error"></label>
         <label>Type of work
           <select name="type">
             <option>Project work</option>
@@ -297,7 +297,7 @@
           </select>
         </label>
         <label>Job details<textarea name="details" rows="4" placeholder="Material, size, quantity, tolerance, required date"></textarea></label>
-        <p class="form-error" id="form-error" role="alert" hidden>Please enter your name and phone number.</p>
+        <p class="form-error" id="form-error" role="alert" hidden></p>
         <button type="submit" class="btn btn-block">Send on WhatsApp</button>
       </form>
     </div>

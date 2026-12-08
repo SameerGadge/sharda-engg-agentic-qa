@@ -55,8 +55,8 @@ def _mutate_wrong_whatsapp_number(site_dir: Path) -> None:
 def _mutate_removed_required_check(site_dir: Path) -> None:
     _replace_once(
         site_dir / "script.js",
-        "if (!name || !phone) { err.hidden = false; return; }",
-        "if (false) { err.hidden = false; return; }",
+        "if (nameProblem || phoneProblem) {",
+        "if (false) {",
     )
 
 

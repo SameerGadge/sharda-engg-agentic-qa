@@ -7,6 +7,12 @@ from playwright.sync_api import Page, expect
 
 
 WHATSAPP_NUMBER = "918975590977"
+ERR_MISSING_NAME = "Please enter your name."
+ERR_INVALID_NAME = "Please enter a valid name using letters only, for example Ramesh Patil."
+ERR_MISSING_PHONE = "Please enter your phone number."
+ERR_INVALID_PHONE = (
+    "Please enter a valid 10-digit Indian mobile number, for example 98765 43210."
+)
 
 
 def _stub_window_open(page: Page) -> None:
@@ -28,14 +34,14 @@ def _get_opened_windows(page: Page) -> list[dict[str, str | None]]:
 
 
 @pytest.mark.parametrize(
-    ("name", "phone"),
+    ("name", "phone", "expected_error", "invalid_field"),
     [
-        ("", ""),
-        ("Ravi Kumar", ""),
-        ("", "9876543210"),
-        ("   ", "9876543210"),
-        ("Ravi Kumar", " \t\n "),
-        ("   ", "   "),
+        ("", "", ERR_MISSING_NAME, "name"),
+        ("", "9876543210", ERR_MISSING_NAME, "name"),
+        ("   ", "9876543210", ERR_MISSING_NAME, "name"),
+        ("   ", "   ", ERR_MISSING_NAME, "name"),
+        ("Ravi Kumar", "", ERR_MISSING_PHONE, "phone"),
+        ("Ravi Kumar", " \t\n ", ERR_MISSING_PHONE, "phone"),
     ],
 )
 def test_enquiry_form_rejects_empty_and_whitespace_inputs(
@@ -43,30 +49,129 @@ def test_enquiry_form_rejects_empty_and_whitespace_inputs(
     base_url: str,
     name: str,
     phone: str,
+    expected_error: str,
+    invalid_field: str,
 ) -> None:
     _stub_window_open(page)
     page.goto(base_url, wait_until="load")
 
     form = page.locator("#enquiry-form")
     err = page.locator("#form-error")
+    name_input = form.locator('input[name="name"]')
+    phone_input = form.locator('input[name="phone"]')
     expect(err).to_be_hidden()
 
-    form.locator('input[name="name"]').fill(name)
-    form.locator('input[name="phone"]').fill(phone)
+    name_input.fill(name)
+    phone_input.fill(phone)
     form.locator('button[type="submit"]').click()
 
     expect(err).to_be_visible()
     expect(err).to_have_attribute("role", "alert")
-    expect(err).to_have_text("Please enter your name and phone number.")
+    expect(err).to_have_text(expected_error)
+
+    if invalid_field == "name":
+        expect(name_input).to_have_attribute("aria-invalid", "true")
+        expect(phone_input).to_have_attribute("aria-invalid", "false")
+        expect(name_input).to_be_focused()
+    else:
+        expect(name_input).to_have_attribute("aria-invalid", "false")
+        expect(phone_input).to_have_attribute("aria-invalid", "true")
+        expect(phone_input).to_be_focused()
+
     assert _get_opened_windows(page) == []
 
 
+def test_enquiry_form_rejects_invalid_names_and_indian_phones(
+    page: Page,
+    base_url: str,
+) -> None:
+    _stub_window_open(page)
+    page.goto(base_url, wait_until="load")
+
+    form = page.locator("#enquiry-form")
+    err = page.locator("#form-error")
+    name_input = form.locator('input[name="name"]')
+    phone_input = form.locator('input[name="phone"]')
+    submit_btn = form.locator('button[type="submit"]')
+
+    for bad_name in ("A", "Ramesh123", "Ramesh@Patil", "..Ramesh"):
+        name_input.fill(bad_name)
+        phone_input.fill("9876543210")
+        submit_btn.click()
+
+        expect(err).to_be_visible()
+        expect(err).to_have_text(ERR_INVALID_NAME)
+        expect(name_input).to_have_attribute("aria-invalid", "true")
+        expect(phone_input).to_have_attribute("aria-invalid", "false")
+        expect(name_input).to_be_focused()
+
+    for bad_phone in ("987654321", "5876543210", "+1 9876543210", "98765abc10"):
+        name_input.fill("Ramesh Patil")
+        phone_input.fill(bad_phone)
+        submit_btn.click()
+
+        expect(err).to_be_visible()
+        expect(err).to_have_text(ERR_INVALID_PHONE)
+        expect(name_input).to_have_attribute("aria-invalid", "false")
+        expect(phone_input).to_have_attribute("aria-invalid", "true")
+        expect(phone_input).to_be_focused()
+
+    assert _get_opened_windows(page) == []
+
+
+def test_enquiry_form_accessibility_attributes_and_error_recovery(
+    page: Page,
+    base_url: str,
+) -> None:
+    _stub_window_open(page)
+    page.goto(base_url, wait_until="load")
+
+    form = page.locator("#enquiry-form")
+    err = page.locator("#form-error")
+    name_input = form.locator('input[name="name"]')
+    phone_input = form.locator('input[name="phone"]')
+    submit_btn = form.locator('button[type="submit"]')
+
+    expect(name_input).to_have_attribute("maxlength", "60")
+    expect(name_input).to_have_attribute("aria-describedby", "form-error")
+    expect(phone_input).to_have_attribute("maxlength", "20")
+    expect(phone_input).to_have_attribute("placeholder", "98765 43210")
+    expect(phone_input).to_have_attribute("aria-describedby", "form-error")
+    expect(form.get_by_label("Phone (mobile)")).to_have_attribute("name", "phone")
+
+    # 1. Both empty -> name error takes precedence
+    submit_btn.click()
+    expect(err).to_have_text(ERR_MISSING_NAME)
+    expect(name_input).to_have_attribute("aria-invalid", "true")
+    expect(name_input).to_have_css("border-color", "rgb(180, 35, 24)")
+    expect(phone_input).to_have_attribute("aria-invalid", "false")
+
+    # 2. Fix name while phone is invalid -> phone becomes invalid
+    name_input.fill("Ramesh Patil")
+    phone_input.fill("12345")
+    submit_btn.click()
+    expect(err).to_have_text(ERR_INVALID_PHONE)
+    expect(name_input).to_have_attribute("aria-invalid", "false")
+    expect(phone_input).to_have_attribute("aria-invalid", "true")
+    expect(phone_input).to_have_css("border-color", "rgb(180, 35, 24)")
+
+    # 3. Fix phone -> error clears and WhatsApp opens once
+    phone_input.fill("9876543210")
+    submit_btn.click()
+    expect(err).to_be_hidden()
+    expect(name_input).to_have_attribute("aria-invalid", "false")
+    expect(phone_input).to_have_attribute("aria-invalid", "false")
+    assert len(_get_opened_windows(page)) == 1
+
+
 @pytest.mark.parametrize(
-    ("raw_name", "raw_phone", "work_type", "service", "details", "expected_details"),
+    ("raw_name", "expected_name", "raw_phone", "expected_phone", "work_type", "service", "details", "expected_details"),
     [
         (
-            "  Amit Sharma  ",
+            "  Amit   Sharma  ",
+            "Amit Sharma",
             " 9876543210 ",
+            "+91 98765 43210",
             "Cash and carry job",
             "Lathe work",
             "20 MS shafts, 25mm dia",
@@ -74,11 +179,23 @@ def test_enquiry_form_rejects_empty_and_whitespace_inputs(
         ),
         (
             "Priya Verma",
-            "9823012345",
+            "Priya Verma",
+            "098230-12345",
+            "+91 98230 12345",
             "Project work",
             "Not sure",
             "",
             "-",
+        ),
+        (
+            "रमेश पाटील",
+            "रमेश पाटील",
+            "91(60000)00000",
+            "+91 60000 00000",
+            "Cash and carry job",
+            "Milling",
+            "Keyway slot",
+            "Keyway slot",
         ),
     ],
 )
@@ -86,7 +203,9 @@ def test_enquiry_form_builds_exact_whatsapp_url_and_message(
     page: Page,
     base_url: str,
     raw_name: str,
+    expected_name: str,
     raw_phone: str,
+    expected_phone: str,
     work_type: str,
     service: str,
     details: str,
@@ -120,8 +239,8 @@ def test_enquiry_form_builds_exact_whatsapp_url_and_message(
 
     expected_msg = (
         "Enquiry from website\n"
-        f"Name: {raw_name.strip()}\n"
-        f"Phone: {raw_phone.strip()}\n"
+        f"Name: {expected_name}\n"
+        f"Phone: {expected_phone}\n"
         f"Work type: {work_type}\n"
         f"Process: {service}\n"
         f"Details: {expected_details}"
