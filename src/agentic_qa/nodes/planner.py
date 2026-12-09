@@ -20,6 +20,7 @@ PLANNER_SYSTEM_PROMPT = """You are a senior QA Architect designing advisory Play
 
 Rules:
 - Focus on complementary, high-value checks NOT already duplicated verbatim by Phase 1 (e.g., accessibility semantics/landmarks/alt text/form labels, keyboard navigation & focus visibility, Open Graph metadata, footer dynamic year, all select dropdown options, special-character encoding in WhatsApp form details, tablet viewport 768px overflow, SVG/icon decorative aria-hidden checks, iframe loading/title attributes).
+- EXCEPTION FOR OBSERVED DEFECTS: If the provided PageInventory already exposes a concrete anomaly (non-empty `unresolved_hash_anchors`, non-empty `first_party_http_errors` or `first_party_console_errors`, any `img` with `loaded: false`, or any non-brand `img` with `alt: null`), ALWAYS include a targeted test case asserting the healthy expectation so triage surfaces the real bug.
 - NEVER generate tests that write to external sites or click external links (tel:, wa.me, Google Maps) without stubbing or inspecting attributes only.
 - Keep the plan focused: 4 to 6 concrete, deterministic, high-signal test cases.
 - Only reference selectors and IDs actually observed in the provided PageInventory JSON."""

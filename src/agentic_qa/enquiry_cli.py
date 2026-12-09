@@ -36,6 +36,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output CSV path (default: artifacts/enquiry_tests/template.csv).",
     )
 
+    sub.add_parser(
+        "generate",
+        add_help=False,
+        help="Generate synthetic Indic/edge-case CSV rows via Gemini (accepts --rows, --languages, --prompt-only).",
+    )
+
     run = sub.add_parser(
         "run",
         help="Execute a 4-column CSV dataset against #enquiry-form in headless Chromium.",
@@ -86,7 +92,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "generate":
+        from agentic_qa.enquiry_synthetic import main as synthetic_main
+
+        return synthetic_main(raw_argv[1:])
+
+    args = _build_parser().parse_args(raw_argv)
 
     if args.command == "template":
         path = write_template_csv(args.output)
@@ -109,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             url_ctx = serve_fixtures(args.fixtures)
 
+        target_mode = "custom" if args.base_url else args.target
         with url_ctx as target_url:
             payload = run_enquiry_csv(
                 args.dataset,
@@ -116,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=args.output_dir,
                 headed=args.headed,
                 slow_mo=args.slowmo,
+                run_params={"target_mode": target_mode},
             )
 
         out_dir = Path(args.output_dir)

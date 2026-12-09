@@ -4,8 +4,10 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import html
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any
 
 from agentic_qa.utils import collect_agentic_failures, parse_junit_xml_records
@@ -25,6 +27,30 @@ def _to_ist_timestamp(raw: str) -> str:
         except ValueError:
             return text
     return text
+
+
+def _format_target_label(raw: Any, fallback: str = "n/a") -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return fallback
+    if text.startswith("http://127.0.0.1") or text.startswith("http://localhost"):
+        return f"local fixtures ({text})"
+    return text
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
@@ -64,13 +90,13 @@ def _enrich_phase3_scenarios(
         s = dict(raw)
         scen_dir = p3_dir / str(s.get("scenario_id") or "")
 
-        if not s.get("phase1_failures"):
+        if s.get("phase1_failures") is None:
             junit_path = scen_dir / "phase1_junit.xml"
             if junit_path.is_file():
                 _, _, _, _, _, p1_fails = parse_junit_xml_records(junit_path)
                 s["phase1_failures"] = p1_fails
 
-        if not s.get("agentic_failures"):
+        if s.get("agentic_failures") is None:
             scen_exec = _read_json_if_exists(scen_dir / "phase2a" / "execution.json")
             scen_triage = _read_json_if_exists(scen_dir / "phase2a" / "triage.json")
             if scen_exec or scen_triage:
@@ -110,13 +136,10 @@ def build_dashboard_data(
     benchmark = _enrich_phase3_scenarios(_read_json_if_exists(p3_dir / "benchmark_results.json"), p3_dir)
     enquiry_tests = _read_json_if_exists(artifacts_dir / "enquiry_tests" / "results.json")
 
-    target_site = (
-        (phase2a_summary or {}).get("base_url")
-        or (phase2b_summary or {}).get("base_url")
-        or "local fixtures / https://sharda-engg.in"
+    target_site = _format_target_label(
+        (phase2a_summary or {}).get("base_url") or (phase2b_summary or {}).get("base_url"),
+        fallback="local fixtures / https://sharda-engg.in",
     )
-    if str(target_site).startswith("http://127.0.0.1") or str(target_site).startswith("http://localhost"):
-        target_site = f"local fixtures ({target_site})"
 
     history: list[dict[str, Any]] = []
     if previous_data_path and previous_data_path.is_file():
@@ -476,12 +499,19 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         scenario_rows_html = '<tr><td colspan="9" class="muted">No Phase 3 benchmark results found.</td></tr>'
     p3_failures_section_html = (
         '<section class="card section" id="p3-failures-section">'
-        '<div class="section-head">'
-        "<h3>Phase 3 Scenario Breakdown (Expected Detections vs. Script Errors)</h3>"
+        '<details id="p3-failures-details" class="section-details" open>'
+        '<summary class="section-summary" id="p3-failures-toggle">'
+        f'<span class="section-title">Phase 3 Scenario Breakdown (Expected Detections vs. Script Errors) {_badge(str(sum(1 for s in p3_scenarios if (s.get("phase1_failures") or s.get("agentic_failures")))), "neutral")}</span>'
+        '<span class="small muted section-toggle-hint no-print" aria-hidden="true"></span>'
+        "</summary>"
+        '<div class="section-body">'
+        '<div class="section-head" style="margin-bottom:8px;">'
+        '<p class="small muted" style="margin: 0;">In bug and selector-drift scenarios, failing tests confirm the injected fault was caught (expected detections). Baseline failures and script errors indicate real test issues.</p>'
         '<button type="button" id="toggle-all-fails-btn" class="filter-btn no-print">Expand all</button>'
         "</div>"
-        '<p class="small muted" style="margin: 0 0 12px;">In bug and selector-drift scenarios, failing tests confirm the injected fault was caught (expected detections). Baseline failures and script errors indicate real test issues.</p>'
         f"{p3_failure_cards}"
+        "</div>"
+        "</details>"
         "</section>"
         if p3_failure_cards
         else ""
@@ -546,7 +576,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             "ok" if enq_total > 0 and enq_failed == 0 else ("bad" if enq_failed > 0 else "neutral"),
         )
         enq_meta = (
-            f"Target: {enq.get('target', 'n/a')} · "
+            f"Target: {_format_target_label(enq.get('target'))} · "
             f"Dataset: {enq.get('dataset', 'n/a')} · "
             f"Run: {_to_ist_timestamp(str(enq.get('generated_at', '')))} · "
             f"{enq.get('duration_seconds', 0)}s"
@@ -825,6 +855,46 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       margin-bottom: 12px;
     }}
     .section-head h3 {{ margin: 0; }}
+    .section-details {{ min-width: 0; max-width: 100%; }}
+    .section-summary {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      list-style: none;
+      user-select: none;
+    }}
+    .section-summary::-webkit-details-marker {{ display: none; }}
+    .section-title {{
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      color: var(--heading);
+      font-size: 1.05rem;
+      font-weight: 700;
+    }}
+    .section-title::before {{
+      content: "▸";
+      color: var(--muted);
+      font-size: 0.9rem;
+      width: 12px;
+      display: inline-block;
+    }}
+    .section-details[open] > .section-summary .section-title::before {{ content: "▾"; }}
+    .section-toggle-hint::after {{ content: "Expand"; }}
+    .section-details[open] > .section-summary .section-toggle-hint::after {{ content: "Collapse"; }}
+    .section-body {{ margin-top: 12px; min-width: 0; max-width: 100%; }}
+    .sub-results-details {{
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px 12px;
+      background: var(--bg);
+      margin-top: 8px;
+    }}
+    .sub-results-details .section-title {{ font-size: 0.95rem; }}
     .p3-scenario-fail {{
       border: 1px solid var(--line);
       border-radius: 8px;
@@ -924,6 +994,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       resize: vertical;
     }}
     a.filter-btn {{ text-decoration: none; display: inline-block; }}
+    a.theme-btn {{ text-decoration: none; display: inline-block; }}
     @page {{ size: A4; margin: 10mm; }}
     @media print {{
       * {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
@@ -961,6 +1032,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       </div>
       <div class="header-actions">
         {_badge('Phase 1–4A Static Report', 'neutral')}
+        <button type="button" id="toggle-sections-btn" class="theme-btn no-print">Collapse all</button>
+        <a href="enquiry_lab.html" id="header-enquiry-lab-link" class="theme-btn no-print">Enquiry Lab ↗</a>
         <button type="button" id="theme-toggle-btn" class="theme-btn no-print" aria-pressed="false">Dark mode</button>
         <button type="button" id="save-pdf-btn" class="pdf-btn no-print">Save as PDF</button>
       </div>
@@ -996,52 +1069,80 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     </section>
 
     <section class="card section" id="phase2a-section">
-      <h3>Phase 2A Advisory Plan &amp; Triage</h3>
-      <p class="small">{html.escape(str(p2a_triage.get('summary') or 'No triage summary available.'))}</p>
-      {p2a_fail_html}
-      <ul class="clean">{plan_items_html}</ul>
+      <details id="phase2a-details" class="section-details" open>
+        <summary class="section-summary" id="phase2a-toggle">
+          <span class="section-title">Phase 2A Advisory Plan &amp; Triage {_badge(str(p2a_status), _status_tone(str(p2a_status)))}</span>
+          <span class="small muted section-toggle-hint no-print" aria-hidden="true"></span>
+        </summary>
+        <div class="section-body">
+          <p class="small">{html.escape(str(p2a_triage.get('summary') or 'No triage summary available.'))}</p>
+          {p2a_fail_html}
+          <ul class="clean">{plan_items_html}</ul>
+        </div>
+      </details>
     </section>
 
     <div class="two-col section" id="phase2b-section">
       <section class="card">
-        <h3>Phase 2B Accessibility (<code>axe-core</code>, <code>iframes: false</code>)</h3>
-        <ul class="clean">{a11y_items_html}</ul>
+        <details id="phase2b-a11y-details" class="section-details" open>
+          <summary class="section-summary" id="phase2b-a11y-toggle">
+            <span class="section-title">Phase 2B Accessibility (<code>axe-core</code>, <code>iframes: false</code>)</span>
+            <span class="small muted section-toggle-hint no-print" aria-hidden="true"></span>
+          </summary>
+          <div class="section-body">
+            <ul class="clean">{a11y_items_html}</ul>
+          </div>
+        </details>
       </section>
       <section class="card">
-        <h3>Phase 2B Personas &amp; Visual Summary</h3>
-        <p class="small">{html.escape(str(visual.get('summary') or 'Visual review not run.'))}</p>
-        <ul class="clean">{persona_items_html}</ul>
+        <details id="phase2b-visual-details" class="section-details" open>
+          <summary class="section-summary" id="phase2b-visual-toggle">
+            <span class="section-title">Phase 2B Personas &amp; Visual Summary</span>
+            <span class="small muted section-toggle-hint no-print" aria-hidden="true"></span>
+          </summary>
+          <div class="section-body">
+            <p class="small">{html.escape(str(visual.get('summary') or 'Visual review not run.'))}</p>
+            <ul class="clean">{persona_items_html}</ul>
+          </div>
+        </details>
       </section>
     </div>
 
     <section class="card section" id="phase3-section">
-      <h3>Phase 3 Bug-Injection Benchmark</h3>
-      <div class="filters" role="group" aria-label="Filter scenarios by category">
-        <button class="filter-btn active" data-filter="all">All ({len(p3_scenarios)})</button>
-        <button class="filter-btn" data-filter="baseline">Baseline</button>
-        <button class="filter-btn" data-filter="bug">Bugs</button>
-        <button class="filter-btn" data-filter="selector_drift">Selector Drift</button>
-      </div>
-      <div class="table-scroll">
-        <table id="benchmark-table">
-          <thead>
-            <tr>
-              <th>Scenario</th>
-              <th>Category</th>
-              <th>Phase 1</th>
-              <th>New a11y</th>
-              <th>Agentic</th>
-              <th>Detected</th>
-              <th>Healer</th>
-              <th>Tokens</th>
-              <th>Latency</th>
-            </tr>
-          </thead>
-          <tbody>
-            {scenario_rows_html}
-          </tbody>
-        </table>
-      </div>
+      <details id="phase3-details" class="section-details" open>
+        <summary class="section-summary" id="phase3-toggle">
+          <span class="section-title">Phase 3 Bug-Injection Benchmark {_badge(f"{len(p3_scenarios)} scenarios", "neutral")}</span>
+          <span class="small muted section-toggle-hint no-print" aria-hidden="true"></span>
+        </summary>
+        <div class="section-body">
+          <div class="filters" role="group" aria-label="Filter scenarios by category">
+            <button class="filter-btn active" data-filter="all">All ({len(p3_scenarios)})</button>
+            <button class="filter-btn" data-filter="baseline">Baseline</button>
+            <button class="filter-btn" data-filter="bug">Bugs</button>
+            <button class="filter-btn" data-filter="selector_drift">Selector Drift</button>
+          </div>
+          <div class="table-scroll">
+            <table id="benchmark-table">
+              <thead>
+                <tr>
+                  <th>Scenario</th>
+                  <th>Category</th>
+                  <th>Phase 1</th>
+                  <th>New a11y</th>
+                  <th>Agentic</th>
+                  <th>Detected</th>
+                  <th>Healer</th>
+                  <th>Tokens</th>
+                  <th>Latency</th>
+                </tr>
+              </thead>
+              <tbody>
+                {scenario_rows_html}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </details>
     </section>
 
     {p3_failures_section_html}
@@ -1049,10 +1150,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     <section class="card section" id="enquiry-csv-section">
       <div class="section-head">
         <h3>Enquiry Form CSV Dataset Tests <span id="enq-summary-badge">{enq_badge}</span></h3>
-        <div class="filters no-print" role="group" aria-label="Filter CSV enquiry rows">
-          <button type="button" class="filter-btn active" data-enq-filter="all">All</button>
-          <button type="button" class="filter-btn" data-enq-filter="pass">Passed</button>
-          <button type="button" class="filter-btn" data-enq-filter="fail">Failed</button>
+        <div class="filters no-print" role="group" aria-label="Enquiry Lab actions" style="margin:0;">
+          <a href="enquiry_lab.html" id="open-enquiry-lab-link" class="filter-btn">Open Enquiry Lab (Synthetic + History) ↗</a>
         </div>
       </div>
       <p class="small muted" id="enq-meta" style="margin: 0 0 10px;">{html.escape(enq_meta)}</p>
@@ -1077,43 +1176,63 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         <textarea id="csv-editor" class="enquiry-textarea" rows="5" placeholder="case_id,name,phone,expected_error&#10;valid-1,Ramesh Patil,9876543210,"></textarea>
       </div>
 
-      <div class="table-scroll">
-        <table id="enquiry-csv-table">
-          <thead>
-            <tr>
-              <th>Case ID</th>
-              <th>Name</th>
-              <th>Phone</th>
-              <th>Expected Error</th>
-              <th>Actual Error</th>
-              <th>Status</th>
-              <th>Details</th>
-            </tr>
-          </thead>
-          <tbody id="enquiry-csv-tbody">{enq_rows_html}</tbody>
-        </table>
-      </div>
+      <details id="enquiry-results-details" class="section-details sub-results-details" open>
+        <summary class="section-summary" id="enquiry-results-toggle">
+          <span class="section-title">CSV Test Results <span id="enq-results-count" class="badge badge-neutral">{len(enq_results)} rows</span></span>
+          <span class="small muted section-toggle-hint no-print" aria-hidden="true"></span>
+        </summary>
+        <div class="section-body">
+          <div class="filters no-print" role="group" aria-label="Filter CSV enquiry rows">
+            <button type="button" class="filter-btn active" data-enq-filter="all">All</button>
+            <button type="button" class="filter-btn" data-enq-filter="pass">Passed</button>
+            <button type="button" class="filter-btn" data-enq-filter="fail">Failed</button>
+          </div>
+          <div class="table-scroll">
+            <table id="enquiry-csv-table">
+              <thead>
+                <tr>
+                  <th>Case ID</th>
+                  <th>Name</th>
+                  <th>Phone</th>
+                  <th>Expected Error</th>
+                  <th>Actual Error</th>
+                  <th>Status</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="enquiry-csv-tbody">{enq_rows_html}</tbody>
+            </table>
+          </div>
+        </div>
+      </details>
     </section>
 
     <section class="card section" id="history-section">
-      <h3>Recent Run History</h3>
-      <div class="table-scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>Time (IST)</th>
-              <th>Target</th>
-              <th>Phase 1</th>
-              <th>P2A</th>
-              <th>a11y</th>
-              <th>Visual</th>
-              <th>Detect</th>
-              <th>Heal</th>
-            </tr>
-          </thead>
-          <tbody>{history_rows_html}</tbody>
-        </table>
-      </div>
+      <details id="history-details" class="section-details" open>
+        <summary class="section-summary" id="history-toggle">
+          <span class="section-title">Recent Run History {_badge(str(len(data.get("history") or [])), "neutral")}</span>
+          <span class="small muted section-toggle-hint no-print" aria-hidden="true"></span>
+        </summary>
+        <div class="section-body">
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time (IST)</th>
+                  <th>Target</th>
+                  <th>Phase 1</th>
+                  <th>P2A</th>
+                  <th>a11y</th>
+                  <th>Visual</th>
+                  <th>Detect</th>
+                  <th>Heal</th>
+                </tr>
+              </thead>
+              <tbody>{history_rows_html}</tbody>
+            </table>
+          </div>
+        </div>
+      </details>
     </section>
   </div>
   <script>
@@ -1188,6 +1307,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
           var scen = pill.getAttribute('data-scenario');
           var target = findFailCard(scen);
           if (!target) return;
+          var p3Parent = document.getElementById('p3-failures-details');
+          if (p3Parent && !p3Parent.open) p3Parent.open = true;
           target.open = !target.open;
           syncPills(scen, target.open);
           if (target.open) {{
@@ -1197,6 +1318,37 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
           }}
         }});
       }});
+      var sectionDetails = document.querySelectorAll('details.section-details');
+      var toggleSectionsBtn = document.getElementById('toggle-sections-btn');
+      function syncToggleSectionsLabel() {{
+        if (!toggleSectionsBtn || !sectionDetails.length) return;
+        var anyOpen = Array.prototype.some.call(sectionDetails, function (d) {{ return d.open; }});
+        toggleSectionsBtn.textContent = anyOpen ? 'Collapse all' : 'Expand all';
+      }}
+      sectionDetails.forEach(function (d) {{
+        var storeKey = d.id ? ('sharda_qa_sec_' + d.id) : '';
+        if (storeKey) {{
+          try {{
+            var saved = localStorage.getItem(storeKey);
+            if (saved === 'closed') d.open = false;
+            else if (saved === 'open') d.open = true;
+          }} catch (e) {{}}
+        }}
+        d.addEventListener('toggle', function () {{
+          if (storeKey) {{
+            try {{ localStorage.setItem(storeKey, d.open ? 'open' : 'closed'); }} catch (e) {{}}
+          }}
+          syncToggleSectionsLabel();
+        }});
+      }});
+      syncToggleSectionsLabel();
+      if (toggleSectionsBtn) {{
+        toggleSectionsBtn.addEventListener('click', function () {{
+          var anyOpen = Array.prototype.some.call(sectionDetails, function (d) {{ return d.open; }});
+          sectionDetails.forEach(function (d) {{ d.open = !anyOpen; }});
+          syncToggleSectionsLabel();
+        }});
+      }}
       var toggleAllBtn = document.getElementById('toggle-all-fails-btn');
       if (toggleAllBtn) {{
         toggleAllBtn.addEventListener('click', function () {{
@@ -1227,7 +1379,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         if (printPrepared) return;
         printPrepared = true;
         reopenedForPrint = [];
-        document.querySelectorAll('details.fail-details, details.p3-scenario-fail').forEach(function (d) {{
+        document.querySelectorAll('details.fail-details, details.p3-scenario-fail, details.section-details').forEach(function (d) {{
           if (!d.open) {{
             d.open = true;
             reopenedForPrint.push(d);
@@ -1291,6 +1443,12 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             ' · Run: ' + (payload.generated_at || '') +
             ' · ' + (payload.duration_seconds || 0) + 's';
         }}
+        var countEl = document.getElementById('enq-results-count');
+        if (countEl) {{
+          countEl.textContent = payload.results.length + ' rows';
+        }}
+        var enqResDetails = document.getElementById('enquiry-results-details');
+        if (enqResDetails) enqResDetails.open = true;
         var tbody = document.getElementById('enquiry-csv-tbody');
         if (tbody) {{
           if (!payload.results.length) {{
@@ -1405,7 +1563,7 @@ def export_dashboard_pdf(html_path: Path, pdf_path: Path) -> Path:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.goto(html_path.resolve().as_uri(), wait_until="load")
             page.evaluate(
-                "() => document.querySelectorAll('details.fail-details, details.p3-scenario-fail').forEach(d => { d.open = true; })"
+                "() => document.querySelectorAll('details.fail-details, details.p3-scenario-fail, details.section-details').forEach(d => { d.open = true; })"
             )
             page.emulate_media(media="print")
             page.pdf(
@@ -1436,10 +1594,18 @@ def generate_dashboard(
         previous_data_path=data_path,
         append_history=append_history,
     )
-    data_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _atomic_write_text(data_path, json.dumps(data, indent=2, ensure_ascii=False))
 
     html_path = output_dir / "index.html"
-    html_path.write_text(render_dashboard_html(data), encoding="utf-8")
+    _atomic_write_text(html_path, render_dashboard_html(data))
+
+    from agentic_qa.enquiry_dashboard import generate_enquiry_lab
+
+    generate_enquiry_lab(
+        artifacts_dir=artifacts_dir,
+        output_path=output_dir / "enquiry_lab.html",
+        main_dashboard_href="index.html",
+    )
     if pdf_path is not None:
         export_dashboard_pdf(html_path, pdf_path)
     return html_path

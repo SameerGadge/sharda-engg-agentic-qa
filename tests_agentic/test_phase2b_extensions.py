@@ -107,6 +107,12 @@ def test_phase2b_graph_and_reporter(tmp_path: Path) -> None:
     assert summary["a11y_violations_count"] == 0
     assert summary["visual_status"] == "pass"
 
+    from agentic_qa.nodes.healer import healer_node
+
+    skipped = healer_node({"output_dir": str(tmp_path / "skip_heal"), "base_url": "http://127.0.0.1:8000"})
+    assert skipped["heal_result"]["attempted"] is False
+    assert skipped["heal_result"]["verified_passing"] is False
+
 
 def test_healer_rejects_empty_fallback_and_dirty_pr_tree(tmp_path: Path) -> None:
     import pytest

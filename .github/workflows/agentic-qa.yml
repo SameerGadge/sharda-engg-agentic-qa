@@ -14,7 +14,7 @@ on:
       model:
         description: "Gemini model name"
         required: false
-        default: "gemini-3.5-flash-lite"
+        default: "gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite"
       run_phase2b:
         description: "Also run Phase 2B extensions (a11y, visual review, personas)"
         type: boolean
@@ -57,7 +57,7 @@ jobs:
             --target "${{ inputs.target || 'fixtures' }}" \
             --fixtures fixtures \
             --output-dir artifacts/phase2a \
-            --model "${{ inputs.model || 'gemini-3.5-flash-lite' }}"
+            --model "${{ inputs.model || 'gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite' }}"
 
       - name: Run Phase 2B Extensions
         if: ${{ inputs.run_phase2b }}
@@ -70,7 +70,7 @@ jobs:
             --target "${{ inputs.target || 'fixtures' }}" \
             --fixtures fixtures \
             --output-dir artifacts/phase2b \
-            --model "${{ inputs.model || 'gemini-3.5-flash-lite' }}"
+            --model "${{ inputs.model || 'gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite' }}"
 
       - name: Upload Phase 2 artifacts
         if: always()

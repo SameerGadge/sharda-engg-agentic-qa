@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import io
 import json
 from pathlib import Path
@@ -31,14 +32,28 @@ Strict Requirements:
 6. Use deterministic Playwright Python snake_case assertions ONLY (`expect(loc).to_be_visible()`, `to_be_hidden()`, `to_have_attribute()`, `to_have_text()`, `to_contain_text()`, `to_have_count()`, `to_be_enabled()`). NEVER use JS camelCase like `toBeVisible` or `toHaveAttribute` or mixed `toHave_count`.
 7. NEVER pass a `lambda` or callable to `expect(...).to_have_attribute(...)` — Playwright expects a `str` or compiled regex. To inspect arbitrary attribute values, call `loc.get_attribute("...")` and use a Python `assert`.
 8. Every `test_advisory_*` function MUST contain at least one `assert` or `expect(...)` check.
-9. For keyboard focus checks in `<header>`, remember `<a class="brand">` precedes `<nav>` links in tab order—focus the target element directly (`loc.focus(); expect(loc).to_be_focused()`) or press `Tab` in a bounded loop rather than assuming a single `Tab` from `body` hits `header nav a`.
+9. For keyboard focus checks in `<header>`, remember `<a class="brand">` precedes `<nav>` links in tab order—focus the target element directly (`loc.focus(); expect(loc).to_be_focused()`) or press `Tab` in a bounded loop rather than assuming a single `Tab` from `body` hits `header nav a`. Also NEVER call `.focus()` on generic `page.locator("button").first` at desktop width (the mobile menu toggle in `<header>` is `display: none` above `820px` and cannot receive focus)—target a visible button like `#enquiry-form button[type="submit"]` or `button:visible` instead.
 10. Use no `time.sleep`, and keep test names prefixed with `test_advisory_`.
 11. Only use selectors grounded in the provided PageInventory and TestPlan.
 12. When filling `#enquiry-form` for happy-path or URL-encoding tests, ALWAYS submit by clicking `#enquiry-form button[type="submit"]` (NEVER call DOM `form.submit()`, which bypasses the JS `submit` event listener and reloads the page). Enter a valid letters-only `name` (e.g., `"Ramesh Patil"`, no digits or symbols like `&`, `#`, `@`) and a valid 10-digit Indian mobile starting with 6–9 (e.g., `"9876543210"`), putting special characters only inside `textarea[name="details"]`.
-13. JavaScript `encodeURIComponent()` intentionally keeps `-_.!~*'()` unencoded (`"(Urgent!)"` stays unencoded). When testing WhatsApp URL encoding, put `&`, `#`, `?`, `=` in `textarea[name="details"]` and assert `%26`, `%23`, `%3F`, `%3D` (or verify decoded text via `urllib.parse.parse_qs`); NEVER assert `%21`, `%28`, `%29`, `%27`, `%2A`, or `'!' not in url`."""
+13. JavaScript `encodeURIComponent()` intentionally keeps `-_.!~*'()` unencoded (`"(Urgent!)"` stays unencoded). When testing WhatsApp URL encoding, put `&`, `#`, `?`, `=` in `textarea[name="details"]` and ONLY assert percent-encoded tokens (`%26`, `%23`, `%3F`, `%3D`) for characters actually present in your `details` input—strictly on the raw URL string (NEVER write a tautological fallback like `or "&" in url`), and remember `urllib.parse.parse_qs(...)` returns ALREADY URL-decoded strings—assert raw literals ARE present (`in decoded_text`, NEVER `not in decoded_text`) on `parse_qs(...)` output; NEVER assert `%21`, `%28`, `%29`, `%27`, `%2A`, or `'!' not in url`.
+14. `<select>` `<option>` tags omit explicit `value="..."` HTML attributes—verify dropdown options via `select_loc.locator("option").all_inner_texts()` (ALWAYS scope to `option`, NEVER call `.all_inner_texts()` directly on `<select>`, which returns one joined string), `.inner_text()`, or `.evaluate("el => el.value")`, NEVER `.get_attribute("value")` (which returns `None`).
+15. Form inputs (`input`, `select`, `textarea`) in `#enquiry-form` use valid HTML5 wrapping `<label>Text<input ...></label>` elements rather than `id` + `label[for=...]` or `aria-label`. When checking form label accessibility, assert `field.evaluate("el => (el.labels && el.labels.length > 0) || Boolean(el.closest('label')) || Boolean(el.getAttribute('aria-label'))")`—NEVER require `id`/`label[for]`/`aria-label` alone.
+16. Decorative icons in `.card-icon` inherit `aria-hidden="true"` from their parent `<div class="card-icon" aria-hidden="true">` (check `el.evaluate("el => Boolean(el.closest('[aria-hidden=\"true\"]'))")`, NEVER require `aria-hidden` directly on every `<svg>`), and decorative `<img>` elements (such as `images/favicon.svg`) use `alt=""` per WCAG—NEVER require `aria-hidden` or `role` on `<img>`.
+17. When verifying image loading (including lazy gallery images), scroll the image into view (`img.scroll_into_view_if_needed()`), wait for `expect(img).to_have_js_property("complete", True)`, and assert `img.evaluate("el => el.naturalWidth") > 0`."""
 
 _PW_CAMEL_METHOD_RE = re.compile(r"\.(not_)?to([A-Z][A-Za-z0-9_]*)\(")
 _PW_TOKEN_METHOD_RE = re.compile(r"^(not_)?to([A-Z][A-Za-z0-9_]*)$")
+
+
+_VALID_PW_MODULES = frozenset({"playwright.sync_api", "playwright.async_api"})
+_VALID_PW_SUBMODULES = ("sync_api", "async_api")
+_SPECIAL_PCT_CHARS: tuple[tuple[str, str], ...] = (
+    ("%26", "&"),
+    ("%23", "#"),
+    ("%3F", "?"),
+    ("%3D", "="),
+)
 
 
 def _to_snake_method(neg: str, suffix: str) -> str:
@@ -46,6 +61,109 @@ def _to_snake_method(neg: str, suffix: str) -> str:
     snake = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", snake).lower()
     snake = re.sub(r"_+", "_", snake).strip("_")
     return f"{neg}to_{snake}"
+
+
+def _apply_token_edits(
+    code: str, edits: list[tuple[tokenize.TokenInfo, str]]
+) -> str:
+    if not edits:
+        return code
+    line_offsets: list[int] = [0]
+    for line in code.splitlines(keepends=True):
+        line_offsets.append(line_offsets[-1] + len(line))
+
+    replacements = [
+        (
+            line_offsets[tok.start[0] - 1] + tok.start[1],
+            line_offsets[tok.end[0] - 1] + tok.end[1],
+            repl,
+        )
+        for tok, repl in sorted(edits, key=lambda item: item[0].start)
+    ]
+    parts: list[str] = []
+    cursor = 0
+    for start, end, repl in replacements:
+        parts.append(code[cursor:start])
+        parts.append(repl)
+        cursor = end
+    parts.append(code[cursor:])
+    return "".join(parts)
+
+
+def _normalize_playwright_imports(code: str) -> str:
+    """Fix common LLM typos in `playwright.sync_api` / `playwright.async_api` imports without mutating strings."""
+    try:
+        raw_tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
+    except tokenize.TokenError:
+        return code
+
+    ignored = {
+        tokenize.ENCODING,
+        tokenize.NL,
+        tokenize.COMMENT,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+    }
+    tokens = [tok for tok in raw_tokens if tok.type not in ignored]
+    if not tokens:
+        return code
+
+    edits: list[tuple[tokenize.TokenInfo, str]] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        stmt_start = (
+            idx == 0
+            or tokens[idx - 1].type == tokenize.NEWLINE
+            or (tokens[idx - 1].type == tokenize.OP and tokens[idx - 1].string == ";")
+        )
+        if not (stmt_start and tok.type == tokenize.NAME and tok.string in {"from", "import"}):
+            idx += 1
+            continue
+
+        is_from = tok.string == "from"
+        idx += 1
+        expect_mod = True
+        while idx < len(tokens):
+            cur = tokens[idx]
+            if cur.type in {tokenize.NEWLINE, tokenize.ENDMARKER} or (
+                cur.type == tokenize.OP and cur.string == ";"
+            ):
+                break
+            if is_from and cur.type == tokenize.NAME and cur.string == "import":
+                break
+            if expect_mod and cur.type == tokenize.NAME:
+                pkg_tok = cur
+                is_pw = pkg_tok.string == "playwright"
+                if not is_pw and difflib.get_close_matches(
+                    pkg_tok.string, ["playwright"], n=1, cutoff=0.75
+                ):
+                    edits.append((pkg_tok, "playwright"))
+                    is_pw = True
+                if (
+                    is_pw
+                    and idx + 2 < len(tokens)
+                    and tokens[idx + 1].type == tokenize.OP
+                    and tokens[idx + 1].string == "."
+                    and tokens[idx + 2].type == tokenize.NAME
+                ):
+                    sub_tok = tokens[idx + 2]
+                    if sub_tok.string not in _VALID_PW_SUBMODULES and not sub_tok.string.startswith("_"):
+                        match = difflib.get_close_matches(
+                            sub_tok.string, _VALID_PW_SUBMODULES, n=1, cutoff=0.68
+                        )
+                        if match:
+                            edits.append((sub_tok, match[0]))
+                    idx += 3
+                    expect_mod = False
+                    continue
+                expect_mod = False
+            elif cur.type == tokenize.OP and cur.string == "," and not is_from:
+                expect_mod = True
+            idx += 1
+        idx += 1
+
+    return _apply_token_edits(code, edits)
 
 
 def _normalize_playwright_assertions(code: str) -> str:
@@ -75,11 +193,7 @@ def _normalize_playwright_assertions(code: str) -> str:
     if not tokens:
         return code
 
-    line_offsets: list[int] = [0]
-    for line in code.splitlines(keepends=True):
-        line_offsets.append(line_offsets[-1] + len(line))
-
-    replacements: list[tuple[int, int, str]] = []
+    edits: list[tuple[tokenize.TokenInfo, str]] = []
     for idx in range(1, len(tokens) - 1):
         prev_tok, tok, next_tok = tokens[idx - 1], tokens[idx], tokens[idx + 1]
         if (
@@ -91,21 +205,9 @@ def _normalize_playwright_assertions(code: str) -> str:
         ):
             match = _PW_TOKEN_METHOD_RE.match(tok.string)
             if match:
-                start = line_offsets[tok.start[0] - 1] + tok.start[1]
-                end = line_offsets[tok.end[0] - 1] + tok.end[1]
-                replacements.append((start, end, _to_snake_method(match.group(1) or "", match.group(2))))
+                edits.append((tok, _to_snake_method(match.group(1) or "", match.group(2))))
 
-    if not replacements:
-        return code
-
-    parts: list[str] = []
-    cursor = 0
-    for start, end, repl in replacements:
-        parts.append(code[cursor:start])
-        parts.append(repl)
-        cursor = end
-    parts.append(code[cursor:])
-    return "".join(parts)
+    return _apply_token_edits(code, edits)
 
 
 def _find_script_issues(code: str) -> list[str]:
@@ -117,6 +219,20 @@ def _find_script_issues(code: str) -> list[str]:
 
     issues: list[str] = []
     for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.startswith("playwright.") and node.module not in _VALID_PW_MODULES:
+                issues.append(
+                    f"Line {node.lineno}: Invalid Playwright module import `{node.module}`; "
+                    "use `from playwright.sync_api import Page, expect`."
+                )
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("playwright.") and alias.name not in _VALID_PW_MODULES:
+                    issues.append(
+                        f"Line {node.lineno}: Invalid Playwright module import `{alias.name}`; "
+                        "use `playwright.sync_api`."
+                    )
+
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             method = node.func.attr
             if method.startswith(("to_", "not_to_")) and any(
@@ -133,15 +249,103 @@ def _find_script_issues(code: str) -> list[str]:
             reads_opened_windows = False
             uses_dom_form_submit = False
             checks_unreserved_pct = False
+            uses_option_locator = False
+            calls_get_attr_value = False
+            uses_networkidle = False
+            uses_time_sleep = False
+            uses_arrow_init_script = False
+            checks_label_for_without_wrapping = False
+            checks_svg_aria_without_closest = False
+            calls_all_inner_texts_on_select = False
+            string_vars: dict[str, str] = {}
+            filled_texts: list[str] = []
+            has_dynamic_fill = False
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Assign)
+                    and len(sub.targets) == 1
+                    and isinstance(sub.targets[0], ast.Name)
+                    and isinstance(sub.value, ast.Constant)
+                    and isinstance(sub.value.value, str)
+                ):
+                    string_vars[sub.targets[0].id] = sub.value.value
+                elif (
+                    isinstance(sub, ast.AnnAssign)
+                    and isinstance(sub.target, ast.Name)
+                    and isinstance(sub.value, ast.Constant)
+                    and isinstance(sub.value.value, str)
+                ):
+                    string_vars[sub.target.id] = sub.value.value
+
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Assert):
                     has_assertion = True
-                elif (
-                    isinstance(sub, ast.Call)
-                    and isinstance(sub.func, ast.Name)
-                    and sub.func.id == "expect"
-                ):
-                    has_assertion = True
+                elif isinstance(sub, ast.Call):
+                    if isinstance(sub.func, ast.Name) and sub.func.id == "expect":
+                        has_assertion = True
+                    elif isinstance(sub.func, ast.Attribute):
+                        if (
+                            sub.func.attr == "get_attribute"
+                            and sub.args
+                            and isinstance(sub.args[0], ast.Constant)
+                            and sub.args[0].value == "value"
+                        ):
+                            calls_get_attr_value = True
+                        elif (
+                            sub.func.attr == "sleep"
+                            and isinstance(sub.func.value, ast.Name)
+                            and sub.func.value.id == "time"
+                        ):
+                            uses_time_sleep = True
+                        elif sub.func.attr == "add_init_script" and sub.args:
+                            first_arg = sub.args[0]
+                            if (
+                                isinstance(first_arg, ast.Constant)
+                                and isinstance(first_arg.value, str)
+                                and re.match(r"^\s*\([^)]*\)\s*=>", first_arg.value)
+                            ):
+                                uses_arrow_init_script = True
+                        elif sub.func.attr == "goto":
+                            for kw in sub.keywords:
+                                if (
+                                    kw.arg == "wait_until"
+                                    and isinstance(kw.value, ast.Constant)
+                                    and kw.value.value == "networkidle"
+                                ):
+                                    uses_networkidle = True
+                        elif sub.func.attr == "all_inner_texts":
+                            # Catch select_loc.all_inner_texts() where locator targets <select> without option
+                            recv = sub.func.value
+                            if isinstance(recv, ast.Name) and "select" in recv.id.lower() and "option" not in recv.id.lower():
+                                calls_all_inner_texts_on_select = True
+                            elif (
+                                isinstance(recv, ast.Call)
+                                and isinstance(recv.func, ast.Attribute)
+                                and recv.func.attr == "locator"
+                                and recv.args
+                                and isinstance(recv.args[0], ast.Constant)
+                                and isinstance(recv.args[0].value, str)
+                                and "select" in recv.args[0].value.lower()
+                                and "option" not in recv.args[0].value.lower()
+                            ):
+                                calls_all_inner_texts_on_select = True
+                        elif sub.func.attr == "fill":
+                            val_node: ast.expr | None = None
+                            for kw in sub.keywords:
+                                if kw.arg == "value":
+                                    val_node = kw.value
+                                    break
+                            if val_node is None:
+                                if len(sub.args) == 1:
+                                    val_node = sub.args[0]
+                                elif len(sub.args) >= 2:
+                                    val_node = sub.args[1]
+                            if isinstance(val_node, ast.Constant) and isinstance(val_node.value, str):
+                                filled_texts.append(val_node.value)
+                            elif isinstance(val_node, ast.Name) and val_node.id in string_vars:
+                                filled_texts.append(string_vars[val_node.id])
+                            elif val_node is not None:
+                                has_dynamic_fill = True
                 if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                     if "__openedWindows" in sub.value:
                         if "window.__openedWindows = []" in sub.value:
@@ -152,6 +356,8 @@ def _find_script_issues(code: str) -> list[str]:
                         uses_dom_form_submit = True
                     if any(tok in sub.value for tok in ("%21", "%28", "%29", "%27", "%2A")):
                         checks_unreserved_pct = True
+                    if "option" in sub.value.lower():
+                        uses_option_locator = True
             if not has_assertion:
                 issues.append(
                     f"`{node.name}` has no `assert` or `expect(...)` check."
@@ -171,6 +377,80 @@ def _find_script_issues(code: str) -> list[str]:
                     f"`{node.name}` expects percent-encoding for RFC/JS unreserved characters `-_.!~*'()`; "
                     "JS `encodeURIComponent()` leaves them unencoded—assert `%26`, `%23`, `%3F`, `%3D` or use `parse_qs`."
                 )
+            if uses_option_locator and calls_get_attr_value:
+                issues.append(
+                    f"`{node.name}` calls `.get_attribute('value')` on `<option>` elements, which omit explicit `value` "
+                    "HTML attributes and return `None`; check `.all_inner_texts()`, `.inner_text()`, or `.evaluate('el => el.value')` instead."
+                )
+            if uses_networkidle:
+                issues.append(
+                    f"`{node.name}` uses `wait_until='networkidle'`, which stalls on third-party iframes/beacons; "
+                    "use `wait_until='load'` instead."
+                )
+            if uses_time_sleep:
+                issues.append(
+                    f"`{node.name}` calls `time.sleep(...)`; use deterministic Playwright `expect(...)` waits instead."
+                )
+            fn_source = ast.get_source_segment(code, node) or ""
+            if "label[for=" in fn_source and ".labels" not in fn_source and "closest(" not in fn_source:
+                checks_label_for_without_wrapping = True
+            if (
+                "aria-hidden" in fn_source
+                and ("svg" in fn_source.lower() or "favicon" in fn_source.lower())
+                and "closest(" not in fn_source
+                and ".card-icon" not in fn_source
+            ):
+                checks_svg_aria_without_closest = True
+            if uses_arrow_init_script:
+                issues.append(
+                    f"`{node.name}` passes an arrow function to `add_init_script(...)` which never executes; "
+                    "use top-level JS statements instead."
+                )
+            if checks_label_for_without_wrapping:
+                issues.append(
+                    f"`{node.name}` checks `label[for=...]` without accounting for HTML5 wrapping `<label><input></label>` "
+                    "controls; use `field.evaluate(\"el => (el.labels && el.labels.length > 0) || Boolean(el.closest('label'))\")`."
+                )
+            if checks_svg_aria_without_closest:
+                issues.append(
+                    f"`{node.name}` checks `aria-hidden` directly on `<svg>`/`favicon` without checking ancestor "
+                    "`el.closest('[aria-hidden=\"true\"]')` (and decorative `<img>` uses `alt=\"\"`, not `aria-hidden`)."
+                )
+            if calls_all_inner_texts_on_select:
+                issues.append(
+                    f"`{node.name}` calls `.all_inner_texts()` directly on a `<select>` locator (which returns a single "
+                    "joined string); call `.locator('option').all_inner_texts()` instead."
+                )
+            if filled_texts and not has_dynamic_fill:
+                all_filled = "\n".join(filled_texts)
+                missing_pct: list[tuple[str, str]] = []
+                for sub in ast.walk(node):
+                    if not isinstance(sub, ast.Assert):
+                        continue
+                    for cmp_node in ast.walk(sub.test):
+                        if (
+                            isinstance(cmp_node, ast.Compare)
+                            and len(cmp_node.ops) == 1
+                            and isinstance(cmp_node.ops[0], ast.In)
+                            and isinstance(cmp_node.left, ast.Constant)
+                            and isinstance(cmp_node.left.value, str)
+                        ):
+                            needle = cmp_node.left.value
+                            upper_needle = needle.upper()
+                            for enc, raw_ch in _SPECIAL_PCT_CHARS:
+                                if enc in upper_needle and raw_ch not in all_filled:
+                                    if (enc, raw_ch) not in missing_pct:
+                                        missing_pct.append((enc, raw_ch))
+                            if needle in {"&", "#"} and needle not in all_filled:
+                                pair = (needle, needle)
+                                if pair not in missing_pct:
+                                    missing_pct.append(pair)
+                for tok, raw_ch in missing_pct:
+                    issues.append(
+                        f"`{node.name}` asserts `{tok}` in the output, but none of its `.fill(...)` "
+                        f"inputs contain `{raw_ch}`; include `{raw_ch}` in `textarea[name='details']` "
+                        f"or remove the `{tok}` assertion."
+                    )
 
     return issues
 
@@ -186,12 +466,22 @@ def _strip_code_fences(raw: str) -> str:
 def _extract_message_text(response: object) -> str:
     content = getattr(response, "content", response)
     if isinstance(content, list):
-        parts = [
-            item.get("text", "") if isinstance(item, dict) else str(item)
-            for item in content
-        ]
-        return "\n".join(parts)
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+            elif isinstance(item, str):
+                parts.append(item)
+        return "".join(parts)
     return str(content)
+
+
+def _sanitize_generated_code(raw: str) -> str:
+    return _normalize_playwright_assertions(
+        _normalize_playwright_imports(_strip_code_fences(raw))
+    )
 
 
 def writer_node(state: QAState) -> QAState:
@@ -204,9 +494,7 @@ def writer_node(state: QAState) -> QAState:
         f"PageInventory:\n```json\n{json.dumps(state['inventory'], indent=2)}\n```"
     )
 
-    code = _normalize_playwright_assertions(
-        _strip_code_fences(_extract_message_text(llm.invoke(prompt)))
-    )
+    code = _sanitize_generated_code(_extract_message_text(llm.invoke(prompt)))
 
     issues = _find_script_issues(code)
     if issues:
@@ -218,9 +506,7 @@ def writer_node(state: QAState) -> QAState:
             f"and return ONLY valid Python code.\n\n"
             f"```python\n{code}\n```"
         )
-        code = _normalize_playwright_assertions(
-            _strip_code_fences(_extract_message_text(llm.invoke(repair_prompt)))
-        )
+        code = _sanitize_generated_code(_extract_message_text(llm.invoke(repair_prompt)))
         try:
             ast.parse(code)
         except SyntaxError:

@@ -166,6 +166,25 @@ def test_dashboard_generation_history_and_playwright_render(tmp_path: Path) -> N
                 visible_rows = page.locator("#benchmark-table tbody tr:visible").count()
                 assert visible_rows == 1
 
+                # Verify collapsible test result sections + Collapse all / Expand all header button
+                assert page.locator("#benchmark-table").is_visible()
+                page.locator("#phase3-toggle").click()
+                assert page.locator("#benchmark-table").is_hidden()
+                page.locator("#phase3-toggle").click()
+                assert page.locator("#benchmark-table").is_visible()
+
+                page.locator("#enquiry-results-toggle").click()
+                assert page.locator("#enquiry-csv-table").is_hidden()
+                page.locator("#enquiry-results-toggle").click()
+                assert page.locator("#enquiry-csv-table").is_visible()
+
+                page.locator("#toggle-sections-btn").click()
+                assert page.locator("#benchmark-table").is_hidden()
+                assert page.locator("#enquiry-csv-table").is_hidden()
+                page.locator("#toggle-sections-btn").click()
+                assert page.locator("#benchmark-table").is_visible()
+                assert page.locator("#enquiry-csv-table").is_visible()
+
                 # Mobile 375px overflow check
                 page.set_viewport_size({"width": 375, "height": 812})
                 overflow = page.evaluate(
@@ -258,10 +277,37 @@ def test_dashboard_renders_failed_tests_for_phase1_phase2a_and_phase3(tmp_path: 
         encoding="utf-8",
     )
 
+    # Empty failure lists in benchmark_results.json must NOT be overwritten by stale disk files
+    clean_scen_dir = artifacts_root / "phase3" / "baseline" / "phase2a"
+    clean_scen_dir.mkdir(parents=True, exist_ok=True)
+    (clean_scen_dir / "triage.json").write_text(
+        json.dumps(
+            {
+                "findings": [
+                    {
+                        "test_name": "stale_aborted_run_error",
+                        "classification": "test_flaky_or_broken_script",
+                        "severity": "medium",
+                        "root_cause": "Stale error from aborted run.",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    p3_json = artifacts_root / "phase3" / "benchmark_results.json"
+    p3_payload = json.loads(p3_json.read_text(encoding="utf-8"))
+    p3_payload["scenarios"][0]["agentic_failures"] = []
+    p3_payload["scenarios"][0]["phase1_failures"] = []
+    p3_json.write_text(json.dumps(p3_payload), encoding="utf-8")
+
     out_dir = tmp_path / "dashboard"
     html_path = dashboard.generate_dashboard(artifacts_root, out_dir, phase1_junit=junit_path)
     html_text = html_path.read_text(encoding="utf-8")
     data = json.loads((out_dir / "dashboard_data.json").read_text(encoding="utf-8"))
+
+    assert data["phase3"]["scenarios"][0]["agentic_failures"] == []
+    assert "stale_aborted_run_error" not in html_text
 
     assert data["phase1"]["failures"][0]["test_name"] == "test_broken_nav_link[chromium]"
     assert data["phase2a"]["failures"][0]["classification"] == "test_flaky_or_broken_script"

@@ -16,6 +16,7 @@ dependencies = [
 agentic = [
   "langgraph>=0.2.0",
   "langchain-google-genai>=2.0.0",
+  "google-genai>=3.5.0",
   "pydantic>=2.7.0",
   "python-dotenv>=1.0.0",
   "axe-playwright-python>=0.1.7",
@@ -28,6 +29,8 @@ agentic-benchmark = "agentic_qa.benchmark.runner:main"
 agentic-dashboard = "agentic_qa.dashboard:main"
 agentic-pipeline = "agentic_qa.pipeline:main"
 agentic-enquiry-test = "agentic_qa.enquiry_cli:main"
+agentic-enquiry-generate = "agentic_qa.enquiry_synthetic:main"
+agentic-enquiry-lab = "agentic_qa.enquiry_dashboard:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -4,9 +4,12 @@ import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Any
+import uuid
 
 from playwright.sync_api import sync_playwright
 
@@ -21,8 +24,61 @@ ERR_INVALID_PHONE = (
 
 CSV_COLUMNS = ("case_id", "name", "phone", "expected_error")
 IST = timezone(timedelta(hours=5, minutes=30))
+ENQUIRY_HISTORY_FILENAME = "history.json"
+MAX_ENQUIRY_HISTORY = 50
 _NAME_ERROR_SET = frozenset({ERR_MISSING_NAME, ERR_INVALID_NAME})
 _PHONE_ERROR_SET = frozenset({ERR_MISSING_PHONE, ERR_INVALID_PHONE})
+
+
+def load_enquiry_history(history_dir: str | Path = "artifacts/enquiry_tests") -> list[dict[str, Any]]:
+    """Load persisted enquiry generation and CSV test run history from *history_dir*."""
+    path = Path(history_dir) / ENQUIRY_HISTORY_FILENAME
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    entries = raw.get("runs") if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        return []
+    return [dict(item) for item in entries if isinstance(item, dict)]
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically replace *path* so concurrent readers never observe partial writes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def append_enquiry_history(
+    history_dir: str | Path,
+    entry: dict[str, Any],
+    *,
+    max_entries: int = MAX_ENQUIRY_HISTORY,
+) -> list[dict[str, Any]]:
+    """Append a run entry (with parameters & results) to *history_dir*/history.json."""
+    out_dir = Path(history_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    history = load_enquiry_history(out_dir)
+    history.append(dict(entry))
+    if max_entries > 0:
+        history = history[-max_entries:]
+    _atomic_write_text(
+        out_dir / ENQUIRY_HISTORY_FILENAME,
+        json.dumps({"runs": history}, indent=2, ensure_ascii=False),
+    )
+    return history
 
 
 @dataclass
@@ -68,6 +124,13 @@ def load_enquiry_csv(csv_path: str | Path) -> list[EnquiryTestCase]:
 
         cases: list[EnquiryTestCase] = []
         for row_idx, raw_row in enumerate(reader, start=2):
+            extra_cols = raw_row.get(None)
+            if extra_cols:
+                case_hint = (raw_row.get(header_map["case_id"]) or "").strip() or f"row-{row_idx - 1}"
+                raise ValueError(
+                    f"Row {row_idx} ({case_hint}) in {path} has extra unquoted comma(s): {extra_cols!r}. "
+                    "Wrap fields containing commas (such as expected_error messages) in double quotes."
+                )
             case_id = (raw_row.get(header_map["case_id"]) or "").strip()
             name = raw_row.get(header_map["name"]) or ""
             phone = raw_row.get(header_map["phone"]) or ""
@@ -121,6 +184,10 @@ def _evaluate_case_outcome(
         expected_prefix = f"https://wa.me/{WHATSAPP_NUMBER}?text="
         if not url.startswith(expected_prefix):
             return False, f"Unexpected WhatsApp URL: {url!r}"
+        if "target" in opened_windows[0] and opened_windows[0].get("target") != "_blank":
+            return False, f"Expected window.open target='_blank', got {opened_windows[0].get('target')!r}"
+        if "features" in opened_windows[0] and "noopener" not in str(opened_windows[0].get("features") or ""):
+            return False, f"Expected 'noopener' in window.open features, got {opened_windows[0].get('features')!r}"
         return True, ""
 
     if not err_visible:
@@ -153,6 +220,8 @@ def run_enquiry_csv(
     output_dir: str | Path = "artifacts/enquiry_tests",
     headed: bool = False,
     slow_mo: int = 0,
+    record_history: bool = True,
+    run_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute all rows from *dataset_path* against *base_url* in a single Chromium session."""
     cases = load_enquiry_csv(dataset_path)
@@ -236,9 +305,9 @@ def run_enquiry_csv(
         "results": results,
     }
 
-    (out_dir / "results.json").write_text(
+    _atomic_write_text(
+        out_dir / "results.json",
         json.dumps(payload, indent=2, ensure_ascii=False),
-        encoding="utf-8",
     )
 
     result_cols = [
@@ -254,9 +323,49 @@ def run_enquiry_csv(
         "phone_aria_invalid",
         "failure_reason",
     ]
-    with (out_dir / "results.csv").open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=result_cols)
-        writer.writeheader()
-        writer.writerows(results)
+    import io
+
+    csv_buf = io.StringIO()
+    writer = csv.DictWriter(csv_buf, fieldnames=result_cols)
+    writer.writeheader()
+    writer.writerows(results)
+    _atomic_write_text(out_dir / "results.csv", csv_buf.getvalue())
+
+    if record_history:
+        total_count = len(results)
+        pass_rate = round(passed_count / total_count, 4) if total_count else 0.0
+        dataset_ref = str(dataset_path)
+        try:
+            rel_ds = Path(dataset_path).resolve().relative_to(out_dir.resolve()).as_posix()
+            if rel_ds.startswith(("generated/", "uploads/")):
+                dataset_ref = rel_ds
+        except ValueError:
+            pass
+        params: dict[str, Any] = {
+            "target": base_url,
+            "dataset": dataset_ref,
+            "row_count": total_count,
+        }
+        if run_params:
+            for key, value in run_params.items():
+                if value is not None:
+                    params[key] = value
+        append_enquiry_history(
+            out_dir,
+            {
+                "run_id": f"test-{datetime.now(IST).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}",
+                "kind": "test",
+                "timestamp": payload["generated_at"],
+                "status": "passed" if failed_count == 0 else "failed",
+                "parameters": params,
+                "results": {
+                    "passed": passed_count,
+                    "failed": failed_count,
+                    "total": total_count,
+                    "pass_rate": pass_rate,
+                    "duration_seconds": duration,
+                },
+            },
+        )
 
     return payload

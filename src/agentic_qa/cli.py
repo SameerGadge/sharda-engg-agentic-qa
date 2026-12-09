@@ -9,7 +9,7 @@ import time
 from urllib.parse import urlparse
 
 from agentic_qa.graph import build_phase2a_graph
-from agentic_qa.llm import DEFAULT_GEMINI_MODEL
+from agentic_qa.llm import ROTATION_MODELS
 from agentic_qa.nodes.explorer import explorer_node
 from agentic_qa.phase2b_graph import build_phase2b_graph
 from agentic_qa.server import serve_fixtures
@@ -57,7 +57,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         default=None,
-        help=f"Gemini model name (defaults to GEMINI_MODEL env var or {DEFAULT_GEMINI_MODEL}).",
+        help=(
+            "Gemini model name, comma-separated rotation list, or 'rotate' "
+            f"(defaults to GEMINI_MODEL env var or rotating {', '.join(ROTATION_MODELS)})."
+        ),
     )
     parser.add_argument(
         "--publish-issue",

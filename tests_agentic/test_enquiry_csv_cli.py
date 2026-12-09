@@ -96,6 +96,10 @@ def test_cli_template_and_run_against_fixtures(tmp_path: Path) -> None:
     assert len(rows) == 5
     assert all(r["passed"] == "True" for r in rows)
 
+    history = enquiry_tests.load_enquiry_history(out_dir)
+    assert len(history) == 1
+    assert history[0]["parameters"]["target_mode"] == "fixtures"
+
 
 def test_cli_run_reports_row_mismatch_with_nonzero_exit(tmp_path: Path) -> None:
     bad_expect_csv = tmp_path / "mismatch.csv"
@@ -158,6 +162,26 @@ def test_custom_expected_error_field_specific_aria_invalid_and_no_pydantic(
     )
     assert ok is False
     assert "aria-invalid on name only" in reason
+
+    bad_unquoted = tmp_path / "unquoted.csv"
+    bad_unquoted.write_text(
+        "case_id,name,phone,expected_error\n"
+        "c-bad,Ramesh123,9876543210,Please enter a valid name using letters only, for example Ramesh Patil.\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unquoted comma"):
+        enquiry_tests.load_enquiry_csv(bad_unquoted)
+
+    bad_target_ok, bad_target_reason = enquiry_tests._evaluate_case_outcome(
+        enquiry_tests.EnquiryTestCase("c-ok", "Ramesh Patil", "9876543210", ""),
+        actual_error="",
+        err_visible=False,
+        name_invalid="false",
+        phone_invalid="false",
+        opened_windows=[{"url": "https://wa.me/918975590977?text=hi", "target": "_self", "features": "noopener"}],
+    )
+    assert bad_target_ok is False
+    assert "_blank" in bad_target_reason
 
     proc = subprocess.run(
         [

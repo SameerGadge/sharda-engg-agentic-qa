@@ -268,6 +268,26 @@ def test_build_gemini_llm_loads_dotenv_before_resolving_model(monkeypatch) -> No
     assert mock_chat.call_args.kwargs["model"] == "gemini-custom-from-dotenv"
     assert mock_chat.call_args.kwargs["google_api_key"] == "test-key"
 
+    from agentic_qa import model_rotation
+
+    model_rotation.reset_model_rotation()
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite")
+    seen_models: list[str] = []
+    with (
+        patch.object(qa_llm, "load_dotenv", return_value=True),
+        patch.object(qa_llm, "ChatGoogleGenerativeAI", side_effect=lambda **kw: seen_models.append(kw["model"])),
+    ):
+        for _ in range(4):
+            qa_llm.build_gemini_llm()
+        qa_llm.build_gemini_llm(model_name="gemini-3.6-flash")
+    assert seen_models == [
+        "gemini-3.5-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.6-flash",
+    ]
+
 
 def test_writer_sanitizer_normalizes_camel_case_and_repairs_lambda(tmp_path: Path) -> None:
     from agentic_qa.nodes.writer import (
@@ -346,23 +366,79 @@ def test_writer_preserves_js_methods_and_survives_unrepaired_syntax(tmp_path: Pa
         WRITER_SYSTEM_PROMPT,
         _find_script_issues,
         _normalize_playwright_assertions,
+        _normalize_playwright_imports,
         writer_node,
     )
 
     assert "letters-only" in WRITER_SYSTEM_PROMPT
     assert 'textarea[name="details"]' in WRITER_SYSTEM_PROMPT
     assert "encodeURIComponent()" in WRITER_SYSTEM_PROMPT
+    assert "ALREADY URL-decoded" in WRITER_SYSTEM_PROMPT
+    assert "NEVER `not in decoded_text`" in WRITER_SYSTEM_PROMPT
+    assert "button:visible" in WRITER_SYSTEM_PROMPT
+    assert 'get_attribute("value")' in WRITER_SYSTEM_PROMPT
 
     bad_submit_and_pct = (
+        "import time\n"
         "from playwright.sync_api import Page\n"
         "def test_advisory_enc(page: Page, base_url: str) -> None:\n"
-        "    page.goto(base_url, wait_until='load')\n"
+        "    page.add_init_script('() => { window.__openedWindows = []; }')\n"
+        "    page.goto(base_url, wait_until='networkidle')\n"
+        "    time.sleep(1)\n"
         "    page.locator('#enquiry-form').evaluate('form => form.submit()')\n"
         "    assert '%21' in 'https://wa.me/x?text=hi!'\n"
+        "    assert page.locator('select option').first.get_attribute('value') == 'Project work'\n"
     )
     script_issues = _find_script_issues(bad_submit_and_pct)
     assert any("form.submit()" in issue for issue in script_issues)
     assert any("encodeURIComponent()" in issue for issue in script_issues)
+    assert any("get_attribute('value')" in issue for issue in script_issues)
+    assert any("networkidle" in issue for issue in script_issues)
+    assert any("time.sleep" in issue for issue in script_issues)
+    assert any("arrow function" in issue for issue in script_issues)
+
+    mismatched_pct = (
+        "from playwright.sync_api import Page\n"
+        "def test_advisory_form_special_characters(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        "    page.fill(\"#enquiry-form input[name='name']\", 'Ramesh Patil')\n"
+        "    page.fill(\"#enquiry-form input[name='phone']\", '9876543210')\n"
+        "    page.fill(\"#enquiry-form textarea[name='details']\", 'Urgent & fast #123?')\n"
+        "    wa_url = 'https://wa.me/918975590977?text=foo'\n"
+        "    assert '%26' in wa_url\n"
+        "    assert '%3D' in wa_url\n"
+    )
+    pct_issues = _find_script_issues(mismatched_pct)
+    assert any("'%3D'" in issue or "`%3D`" in issue for issue in pct_issues)
+    assert not any("%26" in issue for issue in pct_issues)
+
+    matched_pct = mismatched_pct.replace("Urgent & fast #123?", "Urgent & fast #123? ok=yes")
+    assert _find_script_issues(matched_pct) == []
+
+    from agentic_qa.nodes.writer import _extract_message_text
+
+    chunked_resp = SimpleNamespace(
+        content=[
+            {"type": "thinking", "thinking": "planning imports"},
+            {"type": "text", "text": "from playwright.sync_api"},
+            {"type": "text", "text": " import Page, expect\n"},
+        ]
+    )
+    assert _extract_message_text(chunked_resp) == "from playwright.sync_api import Page, expect\n"
+
+    fp_patterns = (
+        "from playwright.sync_api import Page\n"
+        "def test_advisory_fp_checks(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        "    assert page.locator(\"label[for='name']\").count() == 1\n"
+        "    assert page.locator('svg').first.get_attribute('aria-hidden') == 'true'\n"
+        "    type_select = page.locator(\"select[name='type']\")\n"
+        "    assert 'Project work' in type_select.all_inner_texts()\n"
+    )
+    fp_issues = _find_script_issues(fp_patterns)
+    assert any("wrapping `<label>" in issue for issue in fp_issues)
+    assert any("closest('[aria-hidden=\"true\"]')" in issue for issue in fp_issues)
+    assert any(".locator('option').all_inner_texts()" in issue for issue in fp_issues)
 
     src = (
         "from playwright.sync_api import Page, expect\n"
@@ -376,6 +452,42 @@ def test_writer_preserves_js_methods_and_survives_unrepaired_syntax(tmp_path: Pa
     assert ".toLowerCase()" in normalized
     assert ".toString()" in normalized
     assert ".to_be_visible()" in normalized
+
+    typo_imports = (
+        "from playwright.sync_ip import Page, expect\n"
+        "from playright.syncapi import sync_playwright\n"
+        "def test_advisory_imp(page: Page, base_url: str) -> None:\n"
+        "    note = 'from playwright.sync_ip import Page'\n"
+        "    expect(page.locator('h1')).to_be_visible()\n"
+        "    assert 'sync_ip' in note\n"
+    )
+    fixed_imports = _normalize_playwright_imports(typo_imports)
+    assert "from playwright.sync_api import Page, expect\n" in fixed_imports
+    assert "from playwright.sync_api import sync_playwright\n" in fixed_imports
+    assert "note = 'from playwright.sync_ip import Page'" in fixed_imports
+    assert _find_script_issues(fixed_imports) == []
+
+    unknown_pw_mod = "from playwright.bogus_module import Page\n"
+    assert any("playwright.bogus_module" in issue for issue in _find_script_issues(unknown_pw_mod))
+
+    typo_only = (
+        "from playwright.sync_ip import Page, expect\n"
+        "def test_advisory_ok(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        "    expect(page.locator('h1')).to_be_visible()\n"
+    )
+    one_call = iter([SimpleNamespace(content=typo_only)])
+    fake_single_llm = SimpleNamespace(invoke=lambda _prompt: next(one_call))
+    with patch("agentic_qa.nodes.writer.build_gemini_llm", return_value=fake_single_llm):
+        fixed_out = writer_node(
+            {
+                "output_dir": str(tmp_path),
+                "plan": {"target_url": "http://127.0.0.1:8000", "summary": "s", "cases": []},
+                "inventory": {},
+            }
+        )
+    assert "from playwright.sync_api import Page, expect" in fixed_out["generated_test_code"]
+    assert "sync_ip" not in fixed_out["generated_test_code"]
 
     bad_syntax = "def test_advisory_broken(:\n    pass\n"
     calls = iter([SimpleNamespace(content=bad_syntax), SimpleNamespace(content=bad_syntax)])

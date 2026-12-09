@@ -316,7 +316,7 @@ def healer_node(state: QAState) -> QAState:
         result = HealResult(
             attempted=False,
             healed=False,
-            verified_passing=True,
+            verified_passing=False,
             target_file="",
             rationale="No selector_drift detected and no --heal-file provided.",
         )

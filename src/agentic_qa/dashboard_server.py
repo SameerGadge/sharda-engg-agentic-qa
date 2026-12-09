@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from datetime import datetime
 from functools import partial
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler
 import json
 from pathlib import Path
+import re
 import threading
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from agentic_qa import dashboard
 from agentic_qa.enquiry_creation import cases_to_csv_text, starter_template_cases
-from agentic_qa.enquiry_tests import run_enquiry_csv
+from agentic_qa.enquiry_dashboard import generate_enquiry_lab
+from agentic_qa.enquiry_tests import IST, load_enquiry_history, run_enquiry_csv
 from agentic_qa.server import _QuietThreadingHTTPServer, serve_fixtures
 
 
@@ -24,7 +27,10 @@ def _starter_template_csv_text() -> str:
 
 
 def _safe_csv_filename(raw_name: str | None) -> str:
-    candidate = Path(str(raw_name or "uploaded.csv")).name.strip()
+    # Strip both POSIX and Windows path separators, quotes, and control chars.
+    normalized = str(raw_name or "uploaded.csv").replace("\\", "/")
+    candidate = Path(normalized).name.strip()
+    candidate = re.sub(r'[\x00-\x1f\x7f"<>:|?*]+', "_", candidate).strip(". ")
     if not candidate or candidate in {".", ".."}:
         return "uploaded.csv"
     if not candidate.lower().endswith(".csv"):
@@ -33,7 +39,10 @@ def _safe_csv_filename(raw_name: str | None) -> str:
 
 
 class _DashboardRequestHandler(SimpleHTTPRequestHandler):
-    """Serves static dashboard files and JSON API endpoints for CSV enquiry testing."""
+    """Serves static dashboard files and JSON API endpoints for CSV & synthetic enquiry testing."""
+
+    default_page: str = "index.html"
+    ensure_main_dashboard: bool = True
 
     def __init__(
         self,
@@ -44,6 +53,8 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         fixtures_dir: Path,
         phase1_junit: Path | None,
         run_lock: threading.Lock,
+        default_page: str = "index.html",
+        ensure_main_dashboard: bool = True,
         **kwargs: Any,
     ) -> None:
         self.artifacts_dir = artifacts_dir
@@ -51,6 +62,8 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.fixtures_dir = fixtures_dir
         self.phase1_junit = phase1_junit
         self.run_lock = run_lock
+        self.default_page = default_page
+        self.ensure_main_dashboard = ensure_main_dashboard
         super().__init__(*args, directory=directory, **kwargs)
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -104,24 +117,114 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
             raise ValueError("JSON request body must be an object.")
         return data
 
-    def do_GET(self) -> None:  # noqa: N802
-        path = urlparse(self.path).path
-        if path in {"/", "/index.html"}:
-            index_file = self.output_dir / "index.html"
-            if index_file.is_file():
-                raw_html = index_file.read_text(encoding="utf-8")
-                injected = raw_html.replace(
-                    "</head>",
-                    "  <script>window.__DASHBOARD_INTERACTIVE__ = true;</script>\n</head>",
-                    1,
+    def _serve_interactive_html(self, html_file: Path) -> bool:
+        if not html_file.is_file():
+            return False
+        raw_html = html_file.read_text(encoding="utf-8")
+        injected = raw_html.replace(
+            "</head>",
+            "  <script>window.__DASHBOARD_INTERACTIVE__ = true;</script>\n</head>",
+            1,
+        )
+        body = injected.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+        return True
+
+    def _latest_artifact_mtime(self, include_main: bool) -> float:
+        candidates: list[Path] = [
+            self.artifacts_dir / "enquiry_tests" / "results.json",
+            self.artifacts_dir / "enquiry_tests" / "history.json",
+        ]
+        if include_main:
+            candidates.extend(
+                [
+                    self.artifacts_dir / "phase2a" / "summary.json",
+                    self.artifacts_dir / "phase2a" / "triage.json",
+                    self.artifacts_dir / "phase2b" / "phase2b_summary.json",
+                    self.artifacts_dir / "phase3" / "benchmark_results.json",
+                ]
+            )
+            if self.phase1_junit is not None:
+                candidates.append(self.phase1_junit)
+        latest = 0.0
+        for p in candidates:
+            try:
+                if p.is_file():
+                    latest = max(latest, p.stat().st_mtime)
+            except OSError:
+                continue
+        return latest
+
+    def _ensure_fresh_page(self, target_file: Path, *, is_lab: bool) -> None:
+        include_main = not is_lab
+        try:
+            file_mtime = target_file.stat().st_mtime if target_file.is_file() else -1.0
+        except OSError:
+            file_mtime = -1.0
+        if file_mtime >= 0.0 and self._latest_artifact_mtime(include_main) <= file_mtime:
+            return
+        with self.run_lock:
+            try:
+                file_mtime = target_file.stat().st_mtime if target_file.is_file() else -1.0
+            except OSError:
+                file_mtime = -1.0
+            if file_mtime >= 0.0 and self._latest_artifact_mtime(include_main) <= file_mtime:
+                return
+            if is_lab:
+                generate_enquiry_lab(
+                    artifacts_dir=self.artifacts_dir,
+                    output_path=target_file,
+                    main_dashboard_href="index.html" if (self.output_dir / "index.html").is_file() else None,
                 )
-                body = injected.encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
+            elif getattr(self, "ensure_main_dashboard", True):
+                dashboard.generate_dashboard(
+                    artifacts_dir=self.artifacts_dir,
+                    output_dir=self.output_dir,
+                    phase1_junit=self.phase1_junit,
+                    append_history=False,
+                )
+
+    def _refresh_pages(self) -> None:
+        if getattr(self, "ensure_main_dashboard", True):
+            dashboard.generate_dashboard(
+                artifacts_dir=self.artifacts_dir,
+                output_dir=self.output_dir,
+                phase1_junit=self.phase1_junit,
+                append_history=False,
+            )
+            return
+        generate_enquiry_lab(
+            artifacts_dir=self.artifacts_dir,
+            output_path=self.output_dir / "enquiry_lab.html",
+            main_dashboard_href="index.html" if (self.output_dir / "index.html").is_file() else None,
+        )
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+        default_page = getattr(self, "default_page", "index.html")
+        if path == "/":
+            target_file = self.output_dir / default_page
+            self._ensure_fresh_page(target_file, is_lab=(default_page == "enquiry_lab.html"))
+            if self._serve_interactive_html(target_file):
+                return
+
+        if path == "/index.html":
+            index_file = self.output_dir / "index.html"
+            if getattr(self, "ensure_main_dashboard", True):
+                self._ensure_fresh_page(index_file, is_lab=False)
+            if self._serve_interactive_html(index_file):
+                return
+
+        if path in {"/enquiry-lab", "/enquiry-lab.html", "/enquiry_lab.html"}:
+            lab_file = self.output_dir / "enquiry_lab.html"
+            self._ensure_fresh_page(lab_file, is_lab=True)
+            if self._serve_interactive_html(lab_file):
                 return
 
         if path == "/api/enquiry/status":
@@ -135,7 +238,10 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         if path == "/api/enquiry/results":
             results_path = self.artifacts_dir / "enquiry_tests" / "results.json"
             if results_path.is_file():
-                payload = json.loads(results_path.read_text(encoding="utf-8"))
+                try:
+                    payload = json.loads(results_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    payload = {"results": []}
                 self._send_json(payload)
             else:
                 self._send_json({"results": []})
@@ -155,10 +261,50 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
                 )
             return
 
+        if path == "/api/enquiry/history":
+            enquiry_dir = self.artifacts_dir / "enquiry_tests"
+            self._send_json({"runs": load_enquiry_history(enquiry_dir)})
+            return
+
+        if path == "/api/enquiry/dataset":
+            qs = parse_qs(parsed.query)
+            rel_name = str((qs.get("name") or [""])[0]).strip()
+            enquiry_dir = self.artifacts_dir / "enquiry_tests"
+            allowed_dirs = {
+                (enquiry_dir / "generated").resolve(),
+                (enquiry_dir / "uploads").resolve(),
+            }
+            candidate = (enquiry_dir / rel_name).resolve() if rel_name else None
+            if (
+                not rel_name
+                or candidate is None
+                or not candidate.is_file()
+                or candidate.parent not in allowed_dirs
+            ):
+                self._send_json(
+                    {"ok": False, "error": "Dataset not found or outside allowed directory."},
+                    status=HTTPStatus.NOT_FOUND,
+                )
+                return
+            self._send_json(
+                {
+                    "ok": True,
+                    "dataset": rel_name,
+                    "csv_text": candidate.read_text(encoding="utf-8"),
+                }
+            )
+            return
+
         super().do_GET()
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        if path == "/api/enquiry/prompt":
+            self._handle_prompt()
+            return
+        if path == "/api/enquiry/generate":
+            self._handle_generate()
+            return
         if path == "/api/enquiry/run":
             self._handle_run()
             return
@@ -166,6 +312,73 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
             {"ok": False, "error": f"Unknown endpoint: {path}"},
             status=HTTPStatus.NOT_FOUND,
         )
+
+    def _handle_prompt(self) -> None:
+        try:
+            self._verify_same_origin()
+            body = self._read_json_body()
+            from agentic_qa.enquiry_synthetic import build_synthetic_prompt
+
+            prompt = build_synthetic_prompt(
+                row_count=body.get("row_count", 20),
+                indic_languages=body.get("indic_languages"),
+                edge_cases=body.get("edge_cases"),
+                extra_instructions=str(body.get("extra_instructions") or ""),
+            )
+            self._send_json({"ok": True, "prompt": prompt})
+        except Exception as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+
+    def _handle_generate(self) -> None:
+        try:
+            self._verify_same_origin()
+            body = self._read_json_body()
+            from agentic_qa.enquiry_synthetic import (
+                DEFAULT_TEMPERATURE,
+                generate_synthetic_cases,
+            )
+
+            enquiry_dir = self.artifacts_dir / "enquiry_tests"
+            generated_dir = enquiry_dir / "generated"
+            raw_name = body.get("dataset_name")
+            if raw_name:
+                filename = _safe_csv_filename(str(raw_name))
+            else:
+                filename = f"synthetic_{datetime.now(IST).strftime('%Y%m%d_%H%M%S')}.csv"
+            rel_label = f"generated/{filename}"
+            temp_val = body.get("temperature")
+            resolved_temp = (
+                DEFAULT_TEMPERATURE
+                if temp_val is None or temp_val == ""
+                else float(temp_val)
+            )
+
+            with self.run_lock:
+                res = generate_synthetic_cases(
+                    row_count=body.get("row_count", 20),
+                    indic_languages=body.get("indic_languages"),
+                    edge_cases=body.get("edge_cases"),
+                    extra_instructions=str(body.get("extra_instructions") or ""),
+                    model_name=str(body["model"]).strip() if body.get("model") else None,
+                    temperature=resolved_temp,
+                    output_path=generated_dir / filename,
+                    history_dir=enquiry_dir,
+                    dataset_label=rel_label,
+                )
+                self._refresh_pages()
+
+            payload = res.to_dict()
+            payload["dataset_filename"] = filename
+            payload["dataset_relpath"] = rel_label
+            self._send_json(
+                {
+                    "ok": True,
+                    "payload": payload,
+                    "history": load_enquiry_history(enquiry_dir),
+                }
+            )
+        except Exception as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
 
     def _handle_run(self) -> None:
         try:
@@ -181,11 +394,21 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
             filename = _safe_csv_filename(body.get("dataset_name"))
             enquiry_dir = self.artifacts_dir / "enquiry_tests"
             uploads_dir = enquiry_dir / "uploads"
-            uploads_dir.mkdir(parents=True, exist_ok=True)
             dataset_path = uploads_dir / filename
-            dataset_path.write_text(csv_text, encoding="utf-8")
+
+            run_params: dict[str, Any] = {
+                "target_mode": target,
+                "dataset": f"uploads/{filename}",
+            }
+            gen_params = body.get("generation_params")
+            if isinstance(gen_params, dict):
+                for key in ("indic_languages", "edge_cases", "model"):
+                    if gen_params.get(key):
+                        run_params[key] = gen_params[key]
 
             with self.run_lock:
+                uploads_dir.mkdir(parents=True, exist_ok=True)
+                dataset_path.write_text(csv_text, encoding="utf-8")
                 url_ctx = (
                     nullcontext(LIVE_SITE_URL)
                     if target == "live"
@@ -196,15 +419,17 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
                         dataset_path,
                         target_url,
                         output_dir=enquiry_dir,
+                        run_params=run_params,
                     )
-                dashboard.generate_dashboard(
-                    artifacts_dir=self.artifacts_dir,
-                    output_dir=self.output_dir,
-                    phase1_junit=self.phase1_junit,
-                    append_history=False,
-                )
+                self._refresh_pages()
 
-            self._send_json({"ok": True, "payload": payload})
+            self._send_json(
+                {
+                    "ok": True,
+                    "payload": payload,
+                    "history": load_enquiry_history(enquiry_dir),
+                }
+            )
         except Exception as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
 
@@ -217,14 +442,24 @@ def create_dashboard_server(
     port: int = 8000,
     fixtures_dir: Path = Path("fixtures"),
     phase1_junit: Path | None = None,
+    default_page: str = "index.html",
+    ensure_main_dashboard: bool = True,
 ) -> _QuietThreadingHTTPServer:
-    """Build static dashboard assets and return an interactive HTTP server."""
-    dashboard.generate_dashboard(
-        artifacts_dir=artifacts_dir,
-        output_dir=output_dir,
-        phase1_junit=phase1_junit,
-        append_history=False,
-    )
+    """Build dashboard assets and return an interactive HTTP server."""
+    if ensure_main_dashboard:
+        dashboard.generate_dashboard(
+            artifacts_dir=artifacts_dir,
+            output_dir=output_dir,
+            phase1_junit=phase1_junit,
+            append_history=False,
+        )
+    else:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        generate_enquiry_lab(
+            artifacts_dir=artifacts_dir,
+            output_path=output_dir / "enquiry_lab.html",
+            main_dashboard_href="index.html" if (output_dir / "index.html").is_file() else None,
+        )
     run_lock = threading.Lock()
     handler = partial(
         _DashboardRequestHandler,
@@ -234,8 +469,59 @@ def create_dashboard_server(
         fixtures_dir=fixtures_dir,
         phase1_junit=phase1_junit,
         run_lock=run_lock,
+        default_page=default_page,
+        ensure_main_dashboard=ensure_main_dashboard,
     )
     return _QuietThreadingHTTPServer((host, port), handler)
+
+
+def create_enquiry_lab_server(
+    *,
+    artifacts_dir: Path,
+    output_dir: Path,
+    host: str = "127.0.0.1",
+    port: int = 8010,
+    fixtures_dir: Path = Path("fixtures"),
+) -> _QuietThreadingHTTPServer:
+    """Build standalone Enquiry Lab assets and return an interactive HTTP server."""
+    return create_dashboard_server(
+        artifacts_dir=artifacts_dir,
+        output_dir=output_dir,
+        host=host,
+        port=port,
+        fixtures_dir=fixtures_dir,
+        phase1_junit=None,
+        default_page="enquiry_lab.html",
+        ensure_main_dashboard=False,
+    )
+
+
+def serve_enquiry_lab(
+    *,
+    artifacts_dir: Path,
+    output_dir: Path,
+    host: str = "127.0.0.1",
+    port: int = 8010,
+    fixtures_dir: Path = Path("fixtures"),
+) -> int:
+    """Serve the standalone Enquiry Lab dashboard until interrupted."""
+    server = create_enquiry_lab_server(
+        artifacts_dir=artifacts_dir,
+        output_dir=output_dir,
+        host=host,
+        port=port,
+        fixtures_dir=fixtures_dir,
+    )
+    bound_port = server.server_address[1]
+    print(f"Serving Enquiry Lab dashboard on http://{host}:{bound_port}/", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down Enquiry Lab server.", flush=True)
+    finally:
+        server.shutdown()
+        server.server_close()
+    return 0
 
 
 def serve_dashboard(

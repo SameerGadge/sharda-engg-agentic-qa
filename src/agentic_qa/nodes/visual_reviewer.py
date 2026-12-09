@@ -22,7 +22,7 @@ Inspect carefully for:
 - Text clipping, overlapping text/icons, or misaligned grid/cards
 - Broken/placeholder/squished images
 - Low contrast or unreadable labels/buttons
-- Mobile drawer layout, spacing, and button sizing (note: on `mobile_375_menu_open`, an opaque white dropdown drawer overlaying the top of the hero section below the header bar is expected mobile menu behavior—only flag an issue if menu items are transparent over hero text, unreadable, clipped, or overflow horizontally)
+- Mobile drawer layout, spacing, and button sizing (IMPORTANT: on `mobile_375_menu_open`, the mobile navigation is an intentional opaque white dropdown drawer anchored below the 64px header that overlays only the top ~400px of the page without pushing the hero section down. Because it does NOT span the full viewport height, seeing the final line of hero lead text—such as "sample."—partially hidden behind or peeking out right below the drawer's bottom edge is 100% normal overlay behavior, NOT text clipping or a defect. Only flag a mobile menu issue if text/buttons INSIDE the white drawer itself are clipped, unreadable, transparent, or overflow horizontally)
 - Note: a grey/blank map box is expected when third-party map tiles don't load offline; do not treat offline Google Maps iframe tiles as a site defect.
 
 Return a structured VisualReviewReport. Set `overall_status` to `"pass"` if layout/visual quality is clean, `"warnings"` for minor polish items, or `"issues_found"` for clear visual bugs."""

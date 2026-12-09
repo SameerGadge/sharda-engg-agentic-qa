@@ -135,7 +135,7 @@ Validates contact links, media assets, and overall first-party runtime health.
   - `triager.py` deterministically prevents opening issues unless a `real_bug` or `selector_drift` finding is present (even if `overall_status == "test_generation_error"`).
 - **Phase 2B ([`phase2b_graph.py`](../src/agentic_qa/phase2b_graph.py)):** `a11y -> visual_reviewer -> (optional personas) -> healer -> phase2b_reporter` writes outputs to `artifacts/phase2b/`.
   - `a11y.py` runs `axe-core` with `options={"iframes": False}` to exclude the Google Maps iframe.
-  - `visual_reviewer.py` sends desktop (`1280x800`), mobile closed (`375x812`), and mobile open nav screenshots to Gemini (`gemini-3.5-flash-lite`).
+  - `visual_reviewer.py` sends desktop (`1280x800`), mobile closed (`375x812`), and mobile open nav screenshots to Gemini (rotating `gemini-3.5-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`).
   - `personas.py` (`--with-personas`) simulates walk-in and industrial buyer journeys with `window.open` stubbed and first-party console filtering matching `explorer.py`.
   - `healer.py` (`--heal-file`) verifies candidate patches inside an isolated temp directory via `run_sandboxed_pytest`, guards against empty fallback diffs, and verifies a clean git working tree before creating a Draft PR with `--create-draft-pr`.
 - **Advisory CI ([`.github/workflows/agentic-qa.yml`](../.github/workflows/agentic-qa.yml)):** Separates `agentic-generate-and-run` (`contents: read`) from `report-advisory-issue` (`issues: write`, reads only `artifacts/phase2a/summary.json` and `issue_draft.md`).
@@ -158,10 +158,12 @@ Validates contact links, media assets, and overall first-party runtime health.
 
 ---
 
-## 9. Standalone Enquiry CSV Runner ([`src/agentic_qa/enquiry_tests.py`](../src/agentic_qa/enquiry_tests.py), [`enquiry_creation.py`](../src/agentic_qa/enquiry_creation.py), [`enquiry_cli.py`](../src/agentic_qa/enquiry_cli.py))
+## 9. Standalone Enquiry CSV Runner & Synthetic Lab ([`src/agentic_qa/enquiry_tests.py`](../src/agentic_qa/enquiry_tests.py), [`enquiry_creation.py`](../src/agentic_qa/enquiry_creation.py), [`enquiry_synthetic.py`](../src/agentic_qa/enquiry_synthetic.py), [`enquiry_dashboard.py`](../src/agentic_qa/enquiry_dashboard.py), [`enquiry_cli.py`](../src/agentic_qa/enquiry_cli.py))
 
-- Keeps **CSV ingestion & execution** (`enquiry_tests.py`) separate from **CSV creation** (`enquiry_creation.py`) and independent from the Phase 1 CI gate and `[agentic]` dependencies (synthetic data generation will be added later as its own module).
-- Expects the 4-column CSV schema `case_id,name,phone,expected_error` (UTF-8 BOM-safe), allows arbitrary `expected_error` strings so site error copy updates fail cleanly in browser assertions, verifies field-specific `aria-invalid` on known validation errors, and writes `results.json` + `results.csv` to `artifacts/enquiry_tests/`.
+- Keeps **CSV ingestion & execution** (`enquiry_tests.py`) separate from **CSV creation** (`enquiry_creation.py`), **LLM synthetic generation** (`enquiry_synthetic.py`), and the **Enquiry Lab UI** (`enquiry_dashboard.py`), independent from the Phase 1 CI gate. Base CSV/dashboard imports remain usable without `pydantic` or `google-genai`.
+- `enquiry_synthetic.py` (`agentic-enquiry-generate` / `agentic-enquiry-test generate`) accepts user-defined `--rows`, `--languages`, and `--edge-cases`, builds the prompt first (`--prompt-only` to inspect before creation), and invokes Gemini structured output (`store=False`).
+- `enquiry_dashboard.py` (`agentic-enquiry-lab`, also linked at `enquiry_lab.html` / `/enquiry-lab` from the main dashboard) combines Synthetic Prompt Preview, Synthetic CSV Generation, CSV Form Testing, and Recent Runs History (`history.json`, storing both parameters and results).
+- Expects the 4-column CSV schema `case_id,name,phone,expected_error` (UTF-8 BOM-safe), allows arbitrary `expected_error` strings so site error copy updates fail cleanly in browser assertions, verifies field-specific `aria-invalid` on known validation errors, and writes `results.json`, `results.csv`, and `history.json` to `artifacts/enquiry_tests/`.
 
 ---
 

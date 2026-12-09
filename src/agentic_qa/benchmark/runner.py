@@ -18,7 +18,7 @@ from agentic_qa.benchmark.mutations import (
     prepare_mutated_site,
 )
 from agentic_qa.graph import build_phase2a_graph
-from agentic_qa.llm import DEFAULT_GEMINI_MODEL
+from agentic_qa.llm import ROTATION_MODELS
 from agentic_qa.nodes.a11y import run_axe_scan
 from agentic_qa.nodes.executor import build_sandboxed_env
 from agentic_qa.nodes.healer import heal_test_file
@@ -185,7 +185,7 @@ def _render_benchmark_markdown(summary: dict[str, Any], results: list[ScenarioRe
 def run_benchmark(
     fixtures_dir: Path,
     output_dir: Path,
-    model_name: str = DEFAULT_GEMINI_MODEL,
+    model_name: str | None = None,
     run_agentic: bool = True,
     scenario_filter: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -227,7 +227,7 @@ def run_benchmark(
             with serve_fixtures(site_dir) as base_url:
                 with langfuse_trace_scope(
                     f"phase3-{scenario.id}",
-                    metadata={"category": scenario.category, "model": model_name},
+                    metadata={"category": scenario.category, "model": model_name or ",".join(ROTATION_MODELS)},
                 ) as (lf_client, lf_cb):
                     callbacks: list[Any] = [usage_cb]
                     if lf_cb is not None:
@@ -387,7 +387,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--fixtures", default="fixtures", help="Local static snapshot directory.")
     parser.add_argument("--output-dir", default="artifacts/phase3", help="Benchmark artifact output dir.")
-    parser.add_argument("--model", default=DEFAULT_GEMINI_MODEL, help="Gemini model name.")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=(
+            "Optional Gemini model name, comma-separated rotation list, or 'rotate' "
+            f"(defaults to GEMINI_MODEL or rotating {', '.join(ROTATION_MODELS)})."
+        ),
+    )
     parser.add_argument(
         "--skip-agentic",
         action="store_true",

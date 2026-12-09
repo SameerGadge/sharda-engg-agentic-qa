@@ -54,7 +54,7 @@ It combines a **deterministic Playwright CI gate** (blocking, zero AI flakiness)
 ### 3. Advisory LangGraph Loop — Phase 2A (`src/agentic_qa/graph.py`)
 Runs `Explorer -> Planner -> Writer -> Executor -> Triager -> Reporter` via `agentic-qa`:
 1. **Explorer ([`nodes/explorer.py`](src/agentic_qa/nodes/explorer.py)):** Opens the site in headless Chromium (zero LLM cost) and extracts a structured `PageInventory` JSON (headings, nav links, anchors, forms, media, desktop/mobile viewport overflow, first-party errors).
-2. **Planner ([`nodes/planner.py`](src/agentic_qa/nodes/planner.py)):** Sends `PageInventory` + a summary of Phase 1 coverage to Gemini (`gemini-3.5-flash-lite`, free tier) to produce 4–6 complementary test cases (`test_plan.json` / `test_plan.md`).
+2. **Planner ([`nodes/planner.py`](src/agentic_qa/nodes/planner.py)):** Sends `PageInventory` + a summary of Phase 1 coverage to Gemini (rotating `gemini-3.5-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` on free tier) to produce 4–6 complementary test cases (`test_plan.json` / `test_plan.md`).
 3. **Writer ([`nodes/writer.py`](src/agentic_qa/nodes/writer.py)):** Generates a standalone `pytest-playwright` file (`artifacts/phase2a/generated_tests/test_agentic_generated.py`), enforces `window.open` stubbing and Python `snake_case` assertions via a token-aware AST/regex sanitizer (`_normalize_playwright_assertions`, `_find_script_issues`) without altering JavaScript string literals, and runs 1 automatic repair pass on syntax or API issues.
 4. **Executor ([`nodes/executor.py`](src/agentic_qa/nodes/executor.py)):** Runs the LLM-generated test file inside a subprocess whose environment is scrubbed of `GITHUB_TOKEN`, `GH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `*_TOKEN`, parsing `junit.xml` into `execution.json`.
 5. **Triager ([`nodes/triager.py`](src/agentic_qa/nodes/triager.py)):** Classifies any failure as `real_bug`, `test_flaky_or_broken_script`, `selector_drift`, or `environment_or_third_party`. Deterministic Python guards ensure an issue is only recommended when a `real_bug` or `selector_drift` is found—never when tests pass or only script-generation errors occurred.
@@ -84,10 +84,12 @@ Runs via `agentic-qa --phase2b`:
 - **Interactive Local Server (`--serve`):** Starts a local HTTP server (`_QuietThreadingHTTPServer`) with an **Enquiry Form CSV Dataset Tests** runner panel for uploading/editing CSV datasets (stored under `artifacts/enquiry_tests/uploads/`), downloading starter templates or results CSVs, choosing `Local Fixtures` or `Live Site (read-only)`, and running tests live in the browser.
 - **CI Workflow ([`.github/workflows/dashboard.yml`](.github/workflows/dashboard.yml)):** Manual `workflow_dispatch` job that installs base dependencies (`pip install -e .`), builds and uploads `qa-dashboard-site` (and deploys to GitHub Pages when `deploy_pages: true` is set on a public repo or paid plan).
 
-### 7. Standalone Enquiry CSV Runner — Outside CI (`enquiry_tests.py`, `enquiry_creation.py`, `enquiry_cli.py`)
-- **Separated pipelines:** CSV ingestion & single-session Playwright execution ([`enquiry_tests.py`](src/agentic_qa/enquiry_tests.py)) is decoupled from CSV template creation ([`enquiry_creation.py`](src/agentic_qa/enquiry_creation.py)) and requires no `[agentic]` dependencies, leaving synthetic data generation to plug in later as its own standalone module.
+### 7. Standalone Enquiry CSV Runner & Synthetic Lab (`enquiry_tests.py`, `enquiry_creation.py`, `enquiry_synthetic.py`, `enquiry_dashboard.py`, `enquiry_cli.py`)
+- **Separated pipelines:** CSV ingestion & single-session Playwright execution ([`enquiry_tests.py`](src/agentic_qa/enquiry_tests.py)) is decoupled from CSV template creation ([`enquiry_creation.py`](src/agentic_qa/enquiry_creation.py)) and synthetic LLM generation ([`enquiry_synthetic.py`](src/agentic_qa/enquiry_synthetic.py)) so base CSV testing requires no `[agentic]` dependencies.
+- **Standalone Synthetic Generator (`agentic-enquiry-generate` / `agentic-enquiry-test generate`):** Builds a prompt first (`--prompt-only` to inspect before creation) with user-configurable `--rows`, `--languages` (Indic scripts), and edge-case categories (Unicode/format chars, combining marks, incomplete/disallowed phones, precedence), then invokes Gemini structured output (`google-genai` Interactions API).
+- **Separate Enquiry Lab Dashboard (`agentic-enquiry-lab` / linked from `index.html`):** Combines Prompt Preview, Synthetic CSV Generator, CSV Form Tester, and Recent Runs History (parameters + results persisted in `artifacts/enquiry_tests/history.json`), while keeping the existing main dashboard CSV tester unchanged.
 - **4-column CSV schema:** `case_id,name,phone,expected_error` (BOM-safe UTF-8; blank `expected_error` asserts valid WhatsApp submission with `window.open` stubbed, non-empty asserts exact `#form-error` text and field-specific `aria-invalid="true"`).
-- **Outputs:** Writes `results.json` and `results.csv` to `artifacts/enquiry_tests/` without adding runtime to the Phase 1 CI gate.
+- **Outputs:** Writes `results.json`, `results.csv`, and `history.json` to `artifacts/enquiry_tests/` without adding runtime to the Phase 1 CI gate.
 
 ---
 
@@ -112,7 +114,9 @@ Runs via `agentic-qa --phase2b`:
 │   ├── dashboard_server.py            # Local interactive HTTP server for CSV runner
 │   ├── enquiry_cli.py                 # `agentic-enquiry-test` standalone CSV CLI
 │   ├── enquiry_creation.py            # 4-column CSV template/serialization pipeline
-│   ├── enquiry_tests.py               # 4-column CSV ingestion & Playwright runner
+│   ├── enquiry_dashboard.py           # `agentic-enquiry-lab` separate synthetic + CSV dashboard
+│   ├── enquiry_synthetic.py           # `agentic-enquiry-generate` standalone Gemini generator
+│   ├── enquiry_tests.py               # 4-column CSV ingestion, Playwright runner & history
 │   ├── graph.py / phase2b_graph.py    # LangGraph state machines
 │   ├── llm.py                         # Gemini API client config
 │   ├── models.py                      # Pydantic schemas & QAState
@@ -150,7 +154,7 @@ Configure API keys (free Google AI Studio key; optional Langfuse Cloud Hobby key
 
 ```bash
 cp .env.example .env
-# Edit .env and set GEMINI_API_KEY=... (and GEMINI_MODEL=gemini-3.5-flash-lite)
+# Edit .env and set GEMINI_API_KEY=... (and GEMINI_MODEL=gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite)
 ```
 
 ### 2. Choose Target: Local Fixture vs Live Site
@@ -179,7 +183,7 @@ agentic-qa --phase2b --with-personas --target fixtures
 agentic-qa --phase2b --with-personas --target live
 
 # Phase 3 bug-injection benchmark (full Gemini + Healer):
-agentic-benchmark --model gemini-3.5-flash-lite
+agentic-benchmark --model rotate
 # Or fast deterministic + axe-core only (no LLM calls):
 agentic-benchmark --skip-agentic
 
@@ -188,10 +192,13 @@ agentic-dashboard --artifacts-dir artifacts --output-dir artifacts/dashboard
 agentic-dashboard --artifacts-dir artifacts --output-dir artifacts/dashboard --pdf
 agentic-dashboard --serve --port 8000 --phase1-junit artifacts/phase1/junit.xml
 
-# Standalone enquiry-form CSV tests (outside CI):
+# Standalone enquiry-form CSV tests & synthetic generator (outside CI):
 agentic-enquiry-test template --output artifacts/enquiry_tests/template.csv
-agentic-enquiry-test run --dataset artifacts/enquiry_tests/template.csv --target fixtures
+agentic-enquiry-generate --rows 25 --languages Hindi,Marathi,Tamil --prompt-only
+agentic-enquiry-generate --rows 25 --languages Hindi,Marathi,Tamil --output artifacts/enquiry_tests/synthetic.csv
+agentic-enquiry-test run --dataset artifacts/enquiry_tests/synthetic.csv --target fixtures
 agentic-enquiry-test run --dataset artifacts/enquiry_tests/template.csv --target live
+agentic-enquiry-lab --port 8010
 
 # Full pipeline in one go (Phases 1 -> 2A -> 2B -> 3 -> 4A dashboard):
 agentic-pipeline --target fixtures

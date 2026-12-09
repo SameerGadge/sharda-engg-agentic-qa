@@ -5,8 +5,7 @@ import os
 from dotenv import load_dotenv
 from langchain_google_genai import ChatGoogleGenerativeAI
 
-
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+from agentic_qa.model_rotation import DEFAULT_GEMINI_MODEL, ROTATION_MODELS, next_model
 
 
 def get_gemini_api_key() -> str:
@@ -26,11 +25,9 @@ def build_gemini_llm(
     model_name: str | None = None,
     temperature: float | None = None,
 ) -> ChatGoogleGenerativeAI:
-    """Create a ChatGoogleGenerativeAI instance configured for Phase 2A."""
+    """Create a ChatGoogleGenerativeAI instance configured with model rotation support."""
     api_key = get_gemini_api_key()
-    chosen_model = (
-        model_name or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
-    ).strip()
+    chosen_model = next_model(model_name)
     kwargs: dict[str, object] = {
         "model": chosen_model,
         "google_api_key": api_key,
