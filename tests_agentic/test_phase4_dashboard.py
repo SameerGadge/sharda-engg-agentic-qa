@@ -316,7 +316,22 @@ def test_dashboard_distinguishes_script_errors_and_baseline_false_positives(tmp_
                         "phase1_failures": [
                             {"test_name": "test_flaky_nav[chromium]", "message": "Timeout"}
                         ],
-                        "agentic_failures": [],
+                        "agentic_failures": [
+                            {
+                                "test_name": "test_advisory_baseline_script[chromium]",
+                                "message": "AssertionError: bad input",
+                                "classification": "test_flaky_or_broken_script",
+                                "severity": "medium",
+                                "root_cause": "Invalid name input in test script.",
+                            },
+                            {
+                                "test_name": "test_advisory_baseline_fp[chromium]",
+                                "message": "AssertionError: false bug",
+                                "classification": "real_bug",
+                                "severity": "high",
+                                "root_cause": "Mistaken real_bug on baseline.",
+                            },
+                        ],
                     },
                     {
                         "scenario_id": "broken_image_path",
@@ -355,8 +370,10 @@ def test_dashboard_distinguishes_script_errors_and_baseline_false_positives(tmp_
     assert 'class="fail-pill fail-pill-bad no-print"' in html_text
     assert 'class="fail-pill fail-pill-warn no-print"' in html_text
     assert 'class="fail-pill fail-pill-ok no-print"' in html_text
+    assert "1 false pos, 1 script err ▾" in html_text
     assert "1 script error ▾" in html_text
     assert "Phase 1 Unexpected Failures (False Positive)" in html_text
+    assert "Agentic Unexpected Failures (False Positive)" in html_text
     assert "Agentic Script Errors (Unexpected)" in html_text
 
 

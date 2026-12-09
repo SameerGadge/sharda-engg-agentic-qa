@@ -11,7 +11,7 @@ TRIAGER_SYSTEM_PROMPT = """You are a senior QA Triage Engineer analyzing advisor
 Rules:
 - Classify each failure accurately into one of:
   - `real_bug`: verified defect in the target site's HTML/CSS/JS/assets.
-  - `test_flaky_or_broken_script`: mistake in the LLM-generated test code (wrong assertion, missing wait, wrong selector assumption).
+  - `test_flaky_or_broken_script`: mistake in the LLM-generated test code (wrong assertion, missing wait, wrong selector assumption, calling DOM `form.submit()` which bypasses JS listeners, or expecting JS `encodeURIComponent()` to percent-encode unreserved `-_.!~*'()` characters such as `!`, `(`, `)`).
   - `selector_drift`: selector no longer matches an existing site element.
   - `environment_or_third_party`: transient network/browser/third-party noise.
 - If all tests passed (failed == 0 and errors == 0 and exit_code == 0), set `overall_status = "healthy"`, `findings = []`, `should_open_issue = False`, and provide a concise summary.

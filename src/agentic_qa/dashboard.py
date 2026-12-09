@@ -336,30 +336,42 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         )
         s_ag_fails = s.get("agentic_failures") or []
         ag_expected: list[dict[str, Any]] = []
-        ag_unexpected: list[dict[str, Any]] = []
+        ag_false_positives: list[dict[str, Any]] = []
+        ag_script_errors: list[dict[str, Any]] = []
         for af in s_ag_fails:
             cls_name = str(af.get("classification") or "")
-            if not is_baseline and cls_name in {"real_bug", "selector_drift"}:
+            if is_baseline:
+                if cls_name in {"test_flaky_or_broken_script", "environment_or_third_party"}:
+                    ag_script_errors.append(af)
+                else:
+                    ag_false_positives.append(af)
+            elif cls_name in {"real_bug", "selector_drift"}:
                 ag_expected.append(af)
             else:
-                ag_unexpected.append(af)
+                ag_script_errors.append(af)
         if s_ag_fails:
-            if is_baseline:
+            if ag_false_positives:
                 ag_pill_cls = "fail-pill-bad"
-                ag_pill_lbl = f"{len(s_ag_fails)} failed ▾"
-            elif ag_unexpected and not ag_expected:
+                if ag_script_errors:
+                    ag_pill_lbl = (
+                        f"{len(ag_false_positives)} false pos, "
+                        f"{len(ag_script_errors)} script err ▾"
+                    )
+                else:
+                    ag_pill_lbl = f"{len(ag_false_positives)} failed ▾"
+            elif ag_script_errors and not ag_expected:
                 ag_pill_cls = "fail-pill-warn"
                 ag_pill_lbl = (
-                    f"{len(ag_unexpected)} script error"
-                    f"{'s' if len(ag_unexpected) != 1 else ''} ▾"
+                    f"{len(ag_script_errors)} script error"
+                    f"{'s' if len(ag_script_errors) != 1 else ''} ▾"
                 )
-            elif ag_expected and not ag_unexpected:
+            elif ag_expected and not ag_script_errors:
                 ag_pill_cls = "fail-pill-ok"
                 ag_pill_lbl = f"{len(ag_expected)} detected ▾"
             else:
                 ag_pill_cls = "fail-pill-warn"
                 ag_pill_lbl = (
-                    f"{len(ag_expected)} detected, {len(ag_unexpected)} script err ▾"
+                    f"{len(ag_expected)} detected, {len(ag_script_errors)} script err ▾"
                 )
             ag_pill = (
                 f' <button type="button" class="fail-pill {ag_pill_cls} no-print" '
@@ -427,29 +439,28 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
                     "<div class='p3-subhead p3-subhead-ok'>Agentic Expected Detections</div>"
                     f"{_render_failure_list(ag_expected, wide=True)}"
                 )
-            if ag_unexpected:
-                if is_baseline:
-                    summary_badges.append(
-                        _badge(
-                            f"{len(ag_unexpected)} Agentic false positive{'s' if len(ag_unexpected) != 1 else ''}",
-                            "bad",
-                        )
+            if ag_false_positives:
+                summary_badges.append(
+                    _badge(
+                        f"{len(ag_false_positives)} Agentic false positive{'s' if len(ag_false_positives) != 1 else ''}",
+                        "bad",
                     )
-                    sub_lists += (
-                        "<div class='p3-subhead p3-subhead-bad'>Agentic Unexpected Failures (False Positive)</div>"
-                        f"{_render_failure_list(ag_unexpected, wide=True)}"
+                )
+                sub_lists += (
+                    "<div class='p3-subhead p3-subhead-bad'>Agentic Unexpected Failures (False Positive)</div>"
+                    f"{_render_failure_list(ag_false_positives, wide=True)}"
+                )
+            if ag_script_errors:
+                summary_badges.append(
+                    _badge(
+                        f"{len(ag_script_errors)} Agentic script error{'s' if len(ag_script_errors) != 1 else ''}",
+                        "warn",
                     )
-                else:
-                    summary_badges.append(
-                        _badge(
-                            f"{len(ag_unexpected)} Agentic script error{'s' if len(ag_unexpected) != 1 else ''}",
-                            "warn",
-                        )
-                    )
-                    sub_lists += (
-                        "<div class='p3-subhead p3-subhead-warn'>Agentic Script Errors (Unexpected)</div>"
-                        f"{_render_failure_list(ag_unexpected, wide=True)}"
-                    )
+                )
+                sub_lists += (
+                    "<div class='p3-subhead p3-subhead-warn'>Agentic Script Errors (Unexpected)</div>"
+                    f"{_render_failure_list(ag_script_errors, wide=True)}"
+                )
             p3_failure_cards += (
                 f'<details class="p3-scenario-fail" id="fail-{html.escape(scen_id)}" '
                 f'data-scenario="{html.escape(scen_id)}" data-category="{html.escape(cat)}">'

@@ -97,7 +97,15 @@ def run_sandboxed_pytest(
         "pytest",
         str(test_file),
         "-v",
-        *([] if use_conftest else ["--noconftest"]),
+        *(
+            []
+            if use_conftest
+            else [
+                "--noconftest",
+                "-W",
+                "ignore:Session-scoped fixtures defined as instance methods are deprecated:pytest.PytestRemovedIn10Warning",
+            ]
+        ),
         *(["-x"] if stop_on_first_failure else []),
         *(["--headed"] if headed else []),
         *(["--slowmo", str(slow_mo)] if slow_mo > 0 else []),

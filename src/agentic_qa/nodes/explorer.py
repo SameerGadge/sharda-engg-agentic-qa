@@ -14,7 +14,11 @@ from agentic_qa.models import (
     QAState,
     ViewportMetrics,
 )
-from agentic_qa.utils import is_first_party_url, record_first_party_console_error
+from agentic_qa.utils import (
+    is_first_party_url,
+    record_first_party_console_error,
+    scroll_and_wait_for_images,
+)
 
 
 def _collect_viewport_metrics(page: Page, width: int, height: int) -> ViewportMetrics:
@@ -62,16 +66,8 @@ def explore_site(
 
             page.goto(base_url, wait_until="load")
 
-            # Scroll through page so lazy-loaded gallery images initialize
-            page.evaluate(
-                """() => {
-                    for (const img of document.querySelectorAll('img')) {
-                        img.scrollIntoView();
-                    }
-                    window.scrollTo(0, 0);
-                }"""
-            )
-            page.wait_for_timeout(300)
+            # Scroll through page and wait for lazy-loaded gallery images to settle
+            scroll_and_wait_for_images(page)
 
             dom = page.evaluate(
                 """() => {

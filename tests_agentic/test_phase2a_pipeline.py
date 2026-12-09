@@ -342,7 +342,27 @@ def test_quiet_http_server_suppresses_broken_pipe_only(capsys) -> None:
 
 
 def test_writer_preserves_js_methods_and_survives_unrepaired_syntax(tmp_path: Path) -> None:
-    from agentic_qa.nodes.writer import _normalize_playwright_assertions, writer_node
+    from agentic_qa.nodes.writer import (
+        WRITER_SYSTEM_PROMPT,
+        _find_script_issues,
+        _normalize_playwright_assertions,
+        writer_node,
+    )
+
+    assert "letters-only" in WRITER_SYSTEM_PROMPT
+    assert 'textarea[name="details"]' in WRITER_SYSTEM_PROMPT
+    assert "encodeURIComponent()" in WRITER_SYSTEM_PROMPT
+
+    bad_submit_and_pct = (
+        "from playwright.sync_api import Page\n"
+        "def test_advisory_enc(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        "    page.locator('#enquiry-form').evaluate('form => form.submit()')\n"
+        "    assert '%21' in 'https://wa.me/x?text=hi!'\n"
+    )
+    script_issues = _find_script_issues(bad_submit_and_pct)
+    assert any("form.submit()" in issue for issue in script_issues)
+    assert any("encodeURIComponent()" in issue for issue in script_issues)
 
     src = (
         "from playwright.sync_api import Page, expect\n"
@@ -373,7 +393,11 @@ def test_writer_preserves_js_methods_and_survives_unrepaired_syntax(tmp_path: Pa
 
 
 def test_triager_blocks_issue_on_test_generation_error_and_console_filter(tmp_path: Path) -> None:
+    from agentic_qa.nodes.triager import TRIAGER_SYSTEM_PROMPT
     from agentic_qa.utils import record_first_party_console_error
+
+    assert "encodeURIComponent()" in TRIAGER_SYSTEM_PROMPT
+    assert "form.submit()" in TRIAGER_SYSTEM_PROMPT
 
     fake_report = qa_models.TriageReport(
         overall_status="test_generation_error",
@@ -419,3 +443,53 @@ def test_triager_blocks_issue_on_test_generation_error_and_console_filter(tmp_pa
         sink,
     )
     assert sink == ["Uncaught inline error"]
+
+
+def test_executor_suppresses_base_url_deprecation_and_scroll_waits_for_lazy_images(
+    tmp_path: Path,
+) -> None:
+    from playwright.sync_api import sync_playwright
+    from agentic_qa.utils import scroll_and_wait_for_images
+
+    html_file = tmp_path / "lazy.html"
+    img_uri = Path("fixtures/images/shopfront.jpg").resolve().as_uri()
+    html_file.write_text(
+        "<!doctype html><html><body>"
+        "<div style='height:2500px'>spacer</div>"
+        f"<img src='{img_uri}' loading='lazy' width='200' height='200'>"
+        "<img src='https://missing.invalid/broken.jpg' loading='lazy' width='200' height='200'>"
+        "<img src='https://missing.invalid/hidden.jpg' loading='lazy' style='display:none'>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+
+    test_file = tmp_path / "test_base_url_warn.py"
+    test_file.write_text(
+        "from playwright.sync_api import Page\n"
+        "def test_file_page(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        "    assert page.locator('img').count() == 3\n",
+        encoding="utf-8",
+    )
+    exec_res = run_sandboxed_pytest(
+        test_file=test_file,
+        base_url=html_file.resolve().as_uri(),
+        output_dir=tmp_path / "exec_warn",
+    )
+    assert exec_res.exit_code == 0
+    assert "PytestRemovedIn10Warning" not in exec_res.stdout
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": 800, "height": 600})
+            page.route("https://missing.invalid/broken.jpg", lambda route: route.abort())
+            page.goto(html_file.resolve().as_uri(), wait_until="load")
+            scroll_and_wait_for_images(page, timeout_ms=2000)
+            loaded = page.evaluate(
+                "() => Array.from(document.querySelectorAll('img')).map(i => i.complete && i.naturalWidth > 0)"
+            )
+            assert loaded == [True, False, False]
+            assert page.evaluate("() => window.scrollY") == 0
+        finally:
+            browser.close()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from typing import Any
 from urllib.parse import urlparse
 import xml.etree.ElementTree as ET
@@ -29,6 +30,33 @@ def record_first_party_console_error(msg: Any, base_url: str, sink: list[str]) -
     ):
         return
     sink.append(msg.text)
+
+
+def scroll_and_wait_for_images(page: Any, timeout_ms: int = 5000) -> None:
+    """Scroll visible <img> elements into view so lazy images load, wait briefly, and reset scroll."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    count = int(page.evaluate("() => document.querySelectorAll('img').length"))
+    for idx in range(count):
+        page.evaluate(
+            "idx => { const el = document.querySelectorAll('img')[idx]; if (el) el.scrollIntoView({ behavior: 'instant', block: 'center' }); }",
+            idx,
+        )
+        remaining_ms = max(250, int((deadline - time.monotonic()) * 1000))
+        try:
+            page.wait_for_function(
+                """idx => {
+                    const el = document.querySelectorAll('img')[idx];
+                    if (!el) return true;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden') return true;
+                    return el.complete;
+                }""",
+                arg=idx,
+                timeout=remaining_ms,
+            )
+        except Exception:
+            pass
+    page.evaluate("() => window.scrollTo({ top: 0, left: 0, behavior: 'instant' })")
 
 
 def parse_junit_xml_records(

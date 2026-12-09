@@ -9,6 +9,7 @@ from playwright.sync_api import sync_playwright
 
 from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import QAState, VisualReviewReport
+from agentic_qa.utils import scroll_and_wait_for_images
 
 VISUAL_REVIEW_PROMPT = """You are a senior UI/UX & QA visual reviewer inspecting screenshots of a precision metal machining workshop website (Sharda Engineering Works, Nagpur).
 
@@ -40,18 +41,11 @@ def capture_review_screenshots(
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=not headed, slow_mo=slow_mo)
         try:
-            # 1. Desktop full-page screenshot (scroll first so lazy images render)
+            # 1. Desktop full-page screenshot (scroll first so lazy images finish loading)
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.goto(base_url, wait_until="load")
-            page.evaluate(
-                """() => {
-                    for (const img of document.querySelectorAll('img')) {
-                        img.scrollIntoView();
-                    }
-                    window.scrollTo(0, 0);
-                }"""
-            )
-            page.wait_for_timeout(400)
+            scroll_and_wait_for_images(page)
+            page.wait_for_timeout(100)
             desktop_path = screenshots_dir / "desktop_1280.png"
             page.screenshot(path=str(desktop_path), full_page=True)
             captured.append(("desktop_1280", desktop_path))

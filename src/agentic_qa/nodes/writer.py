@@ -33,7 +33,9 @@ Strict Requirements:
 8. Every `test_advisory_*` function MUST contain at least one `assert` or `expect(...)` check.
 9. For keyboard focus checks in `<header>`, remember `<a class="brand">` precedes `<nav>` links in tab order—focus the target element directly (`loc.focus(); expect(loc).to_be_focused()`) or press `Tab` in a bounded loop rather than assuming a single `Tab` from `body` hits `header nav a`.
 10. Use no `time.sleep`, and keep test names prefixed with `test_advisory_`.
-11. Only use selectors grounded in the provided PageInventory and TestPlan."""
+11. Only use selectors grounded in the provided PageInventory and TestPlan.
+12. When filling `#enquiry-form` for happy-path or URL-encoding tests, ALWAYS submit by clicking `#enquiry-form button[type="submit"]` (NEVER call DOM `form.submit()`, which bypasses the JS `submit` event listener and reloads the page). Enter a valid letters-only `name` (e.g., `"Ramesh Patil"`, no digits or symbols like `&`, `#`, `@`) and a valid 10-digit Indian mobile starting with 6–9 (e.g., `"9876543210"`), putting special characters only inside `textarea[name="details"]`.
+13. JavaScript `encodeURIComponent()` intentionally keeps `-_.!~*'()` unencoded (`"(Urgent!)"` stays unencoded). When testing WhatsApp URL encoding, put `&`, `#`, `?`, `=` in `textarea[name="details"]` and assert `%26`, `%23`, `%3F`, `%3D` (or verify decoded text via `urllib.parse.parse_qs`); NEVER assert `%21`, `%28`, `%29`, `%27`, `%2A`, or `'!' not in url`."""
 
 _PW_CAMEL_METHOD_RE = re.compile(r"\.(not_)?to([A-Z][A-Za-z0-9_]*)\(")
 _PW_TOKEN_METHOD_RE = re.compile(r"^(not_)?to([A-Z][A-Za-z0-9_]*)$")
@@ -129,6 +131,8 @@ def _find_script_issues(code: str) -> list[str]:
             has_assertion = False
             stubs_window_open = False
             reads_opened_windows = False
+            uses_dom_form_submit = False
+            checks_unreserved_pct = False
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Assert):
                     has_assertion = True
@@ -144,6 +148,10 @@ def _find_script_issues(code: str) -> list[str]:
                             stubs_window_open = True
                         else:
                             reads_opened_windows = True
+                    if ".submit()" in sub.value:
+                        uses_dom_form_submit = True
+                    if any(tok in sub.value for tok in ("%21", "%28", "%29", "%27", "%2A")):
+                        checks_unreserved_pct = True
             if not has_assertion:
                 issues.append(
                     f"`{node.name}` has no `assert` or `expect(...)` check."
@@ -152,6 +160,16 @@ def _find_script_issues(code: str) -> list[str]:
                 issues.append(
                     f"`{node.name}` stubs `window.open` (`window.__openedWindows`) "
                     "without asserting the captured `window.__openedWindows` entries."
+                )
+            if uses_dom_form_submit:
+                issues.append(
+                    f"`{node.name}` calls DOM `form.submit()`, which bypasses JS submit listeners; "
+                    "click `#enquiry-form button[type='submit']` instead."
+                )
+            if checks_unreserved_pct:
+                issues.append(
+                    f"`{node.name}` expects percent-encoding for RFC/JS unreserved characters `-_.!~*'()`; "
+                    "JS `encodeURIComponent()` leaves them unencoded—assert `%26`, `%23`, `%3F`, `%3D` or use `parse_qs`."
                 )
 
     return issues
