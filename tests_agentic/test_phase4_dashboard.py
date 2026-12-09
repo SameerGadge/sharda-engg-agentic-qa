@@ -439,3 +439,153 @@ def test_dashboard_cli_exports_pdf_report(tmp_path: Path) -> None:
     assert rc_custom == 0
     assert custom_pdf.is_file()
     assert custom_pdf.read_bytes().startswith(b"%PDF-")
+
+
+def test_dashboard_renders_enquiry_csv_results_and_interactive_server(tmp_path: Path) -> None:
+    import threading
+    import urllib.request
+    from agentic_qa.dashboard_server import create_dashboard_server
+
+    artifacts_root = _write_sample_artifacts(tmp_path / "artifacts")
+    (artifacts_root / "enquiry_tests").mkdir(parents=True, exist_ok=True)
+    (artifacts_root / "enquiry_tests" / "results.json").write_text(
+        json.dumps(
+            {
+                "generated_at": "2026-12-09 02:00 IST",
+                "target": "https://sharda-engg.in",
+                "dataset": "synthetic.csv",
+                "total": 1,
+                "passed": 1,
+                "failed": 0,
+                "duration_seconds": 1.2,
+                "results": [
+                    {
+                        "case_id": "syn-001",
+                        "name": "Ramesh Patil",
+                        "phone": "9876543210",
+                        "expected_error": "",
+                        "actual_error": "",
+                        "passed": True,
+                        "wa_opened_count": 1,
+                        "failure_reason": "",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "dashboard"
+    server = create_dashboard_server(
+        artifacts_dir=artifacts_root,
+        output_dir=out_dir,
+        port=0,
+        fixtures_dir=Path("fixtures"),
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        tmpl_text = urllib.request.urlopen(f"{base}/api/enquiry/template", timeout=5).read().decode("utf-8")
+        assert tmpl_text.startswith("case_id,name,phone,expected_error")
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.goto(base, wait_until="load")
+
+                panel = page.locator("#enquiry-interactive-panel")
+                panel.wait_for(state="visible", timeout=5000)
+                assert "1/1 passed" in page.locator("#enq-summary-badge").inner_text()
+
+                page.locator("#csv-editor").fill(
+                    "case_id,name,phone,expected_error\n"
+                    "c-1,Ramesh Patil,9876543210,\n"
+                    "c-2,,9876543210,Please enter your name.\n"
+                )
+                page.locator("#csv-target-select").select_option("fixtures")
+                page.locator("#csv-run-btn").click()
+
+                page.locator("#csv-status").wait_for(state="visible")
+                page.wait_for_function(
+                    "() => (document.getElementById('enq-summary-badge')?.innerText || '').includes('2/2 passed')",
+                    timeout=15000,
+                )
+                assert page.locator("#enquiry-csv-tbody tr").count() == 2
+            finally:
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_dashboard_save_pdf_print_guard_and_server_security(tmp_path: Path) -> None:
+    import io
+    from unittest.mock import patch
+    from agentic_qa.dashboard_server import _DashboardRequestHandler
+
+    artifacts_root = _write_sample_artifacts(tmp_path / "artifacts")
+    p3_json = artifacts_root / "phase3" / "benchmark_results.json"
+    p3_data = json.loads(p3_json.read_text(encoding="utf-8"))
+    p3_data["scenarios"][1]["phase1_failures"] = [
+        {"test_name": "test_form_id[chromium]", "message": "TimeoutError: #enquiry-form"}
+    ]
+    p3_json.write_text(json.dumps(p3_data), encoding="utf-8")
+
+    out_dir = tmp_path / "dashboard"
+    html_path = dashboard.generate_dashboard(artifacts_root, out_dir)
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "printPrepared" in html_text
+    assert ":root, :root[data-theme=\"dark\"]" not in html_text
+
+    # Verify Save as PDF button restores closed <details> after afterprint even when beforeprint fires
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.goto(html_path.resolve().as_uri(), wait_until="load")
+            page.evaluate("() => { window.print = () => window.dispatchEvent(new Event('beforeprint')); }")
+            detail = page.locator("details.p3-scenario-fail").first
+            assert detail.evaluate("el => el.open") is False
+            page.locator("#save-pdf-btn").click()
+            assert detail.evaluate("el => el.open") is True
+            page.evaluate("() => window.dispatchEvent(new Event('afterprint'))")
+            assert detail.evaluate("el => el.open") is False
+        finally:
+            browser.close()
+
+    # Verify _DashboardRequestHandler security & uploads subdirectory without binding sockets
+    handler = _DashboardRequestHandler.__new__(_DashboardRequestHandler)
+    handler.artifacts_dir = artifacts_root
+    handler.output_dir = out_dir
+    handler.fixtures_dir = Path("fixtures")
+    handler.phase1_junit = None
+    handler.run_lock = __import__("threading").Lock()
+    handler.headers = {"Origin": "https://evil.example", "Host": "127.0.0.1:8000"}
+    sent: list[tuple[int, dict]] = []
+    handler._send_json = lambda payload, status=200: sent.append((int(status), payload))
+    handler._handle_run()
+    assert sent[-1][0] == 400 and "cross-origin" in sent[-1][1]["error"]
+
+    payload_bytes = json.dumps({"csv_text": "case_id,name,phone,expected_error\nc1,Ram,9876543210,\n", "dataset_name": "synthetic.csv", "target": "fixtures"}).encode("utf-8")
+    handler.headers = {
+        "Origin": "http://127.0.0.1:8000",
+        "Host": "127.0.0.1:8000",
+        "Content-Type": "text/plain",
+        "Content-Length": str(len(payload_bytes)),
+    }
+    handler.rfile = io.BytesIO(payload_bytes)
+    handler._handle_run()
+    assert sent[-1][0] == 400 and "application/json" in sent[-1][1]["error"]
+
+    handler.headers["Content-Type"] = "application/json"
+    handler.rfile = io.BytesIO(payload_bytes)
+    with patch("agentic_qa.dashboard_server.run_enquiry_csv", return_value={"total": 1, "passed": 1, "failed": 0}) as mock_run:
+        handler._handle_run()
+    assert sent[-1][0] == 200
+    saved_dataset = Path(mock_run.call_args[0][0])
+    assert saved_dataset.parent.name == "uploads"
+    assert saved_dataset.name == "synthetic.csv"

@@ -7,7 +7,7 @@ from playwright.sync_api import sync_playwright
 
 from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import PersonaResult, PersonasReport, QAState
-from agentic_qa.utils import is_first_party_url
+from agentic_qa.utils import record_first_party_console_error
 
 
 PERSONA_CONFIGS = [
@@ -57,10 +57,7 @@ def _simulate_persona_journey(
             )
             page.on(
                 "console",
-                lambda msg: console_errors.append(msg.text)
-                if msg.type == "error"
-                and is_first_party_url((msg.location or {}).get("url", ""), base_url)
-                else None,
+                lambda msg: record_first_party_console_error(msg, base_url, console_errors),
             )
 
             page.goto(base_url, wait_until="load")

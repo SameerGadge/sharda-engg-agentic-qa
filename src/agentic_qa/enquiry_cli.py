@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+import argparse
+from contextlib import nullcontext
+from pathlib import Path
+import sys
+from urllib.parse import urlparse
+
+from agentic_qa.enquiry_creation import write_template_csv
+from agentic_qa.enquiry_tests import run_enquiry_csv
+from agentic_qa.server import serve_fixtures
+
+
+LIVE_SITE_URL = "https://sharda-engg.in"
+
+
+def _is_local_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agentic-enquiry-test",
+        description="Standalone CSV-driven enquiry-form test runner and template creator.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    tmpl = sub.add_parser(
+        "template",
+        help="Write a starter 4-column CSV template (case_id,name,phone,expected_error).",
+    )
+    tmpl.add_argument(
+        "--output",
+        default="artifacts/enquiry_tests/template.csv",
+        help="Output CSV path (default: artifacts/enquiry_tests/template.csv).",
+    )
+
+    run = sub.add_parser(
+        "run",
+        help="Execute a 4-column CSV dataset against #enquiry-form in headless Chromium.",
+    )
+    run.add_argument(
+        "--dataset",
+        required=True,
+        help="Path to the input CSV file (columns: case_id, name, phone, expected_error).",
+    )
+    run.add_argument(
+        "--target",
+        choices=["fixtures", "live"],
+        default="fixtures",
+        help="Target to test: 'fixtures' (local mirror, default) or 'live' (https://sharda-engg.in, read-only).",
+    )
+    run.add_argument(
+        "--fixtures",
+        default="fixtures",
+        help="Path to local static site mirror (used when --target fixtures and --base-url is omitted).",
+    )
+    run.add_argument(
+        "--base-url",
+        default=None,
+        help="Optional explicit base URL (must be localhost/127.0.0.1 unless --allow-live-readonly is set).",
+    )
+    run.add_argument(
+        "--allow-live-readonly",
+        action="store_true",
+        help="Allow read-only targeting of a non-local URL.",
+    )
+    run.add_argument(
+        "--output-dir",
+        default="artifacts/enquiry_tests",
+        help="Directory for results.json and results.csv (default: artifacts/enquiry_tests).",
+    )
+    run.add_argument(
+        "--headed",
+        action="store_true",
+        help="Launch Chromium with a visible browser window instead of headless mode.",
+    )
+    run.add_argument(
+        "--slowmo",
+        type=int,
+        default=0,
+        help="Slow down Playwright operations by N milliseconds.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+
+    if args.command == "template":
+        path = write_template_csv(args.output)
+        print(f"Template CSV written: {path}")
+        return 0
+
+    if args.command == "run":
+        if args.base_url and not _is_local_url(args.base_url) and not args.allow_live_readonly:
+            print(
+                "Refusing non-local --base-url without --allow-live-readonly "
+                "(use --target live for read-only live checks or pass --allow-live-readonly).",
+                file=sys.stderr,
+            )
+            return 2
+
+        if args.base_url:
+            url_ctx = nullcontext(args.base_url.rstrip("/"))
+        elif args.target == "live":
+            url_ctx = nullcontext(LIVE_SITE_URL)
+        else:
+            url_ctx = serve_fixtures(args.fixtures)
+
+        with url_ctx as target_url:
+            payload = run_enquiry_csv(
+                args.dataset,
+                target_url,
+                output_dir=args.output_dir,
+                headed=args.headed,
+                slow_mo=args.slowmo,
+            )
+
+        out_dir = Path(args.output_dir)
+        print(
+            f"Enquiry CSV run complete | target={payload['target']} | "
+            f"{payload['passed']}/{payload['total']} passed ({payload['duration_seconds']}s)"
+        )
+        print(f"Results: {out_dir / 'results.json'} | {out_dir / 'results.csv'}")
+        for r in payload["results"]:
+            status = "PASS" if r["passed"] else "FAIL"
+            detail = f" — {r['failure_reason']}" if r["failure_reason"] else ""
+            print(f"  [{status}] {r['case_id']}{detail}")
+
+        return 0 if payload["failed"] == 0 else 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

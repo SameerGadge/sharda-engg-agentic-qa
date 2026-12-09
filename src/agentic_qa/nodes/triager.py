@@ -15,7 +15,7 @@ Rules:
   - `selector_drift`: selector no longer matches an existing site element.
   - `environment_or_third_party`: transient network/browser/third-party noise.
 - If all tests passed (failed == 0 and errors == 0 and exit_code == 0), set `overall_status = "healthy"`, `findings = []`, `should_open_issue = False`, and provide a concise summary.
-- Only set `should_open_issue = True` when there is at least one `real_bug` or `selector_drift` (or persistent `test_generation_error`).
+- Only set `should_open_issue = True` when there is at least one `real_bug` or `selector_drift` finding. Never open an issue solely for `test_flaky_or_broken_script` or `test_generation_error`.
 - Do NOT fabricate failures or unverified file paths."""
 
 
@@ -40,7 +40,7 @@ def triager_node(state: QAState) -> QAState:
         has_actionable = any(
             f.classification in {"real_bug", "selector_drift"} for f in report.findings
         )
-        if not has_actionable and report.overall_status != "test_generation_error":
+        if not has_actionable:
             report.should_open_issue = False
 
     report_dict = report.model_dump()

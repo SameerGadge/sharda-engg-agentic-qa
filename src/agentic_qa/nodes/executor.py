@@ -7,9 +7,9 @@ import subprocess
 import sys
 import threading
 import time
-import xml.etree.ElementTree as ET
 
 from agentic_qa.models import ExecutionResult, FailureDetail, QAState
+from agentic_qa.utils import parse_junit_xml_records
 
 
 SENSITIVE_ENV_KEYS = frozenset(
@@ -35,35 +35,8 @@ def build_sandboxed_env(base_env: dict[str, str] | None = None) -> dict[str, str
 
 
 def _parse_junit_xml(junit_path: Path) -> tuple[int, int, int, int, int, list[FailureDetail]]:
-    if not junit_path.is_file():
-        return 0, 0, 0, 0, 0, []
-
-    tree = ET.parse(junit_path)
-    root = tree.getroot()
-    suites = root.findall(".//testsuite") if root.tag != "testsuite" else [root]
-
-    total = passed = failed = errors = skipped = 0
-    failures: list[FailureDetail] = []
-
-    for suite in suites:
-        suite_tests = int(suite.attrib.get("tests", 0))
-        suite_failures = int(suite.attrib.get("failures", 0))
-        suite_errors = int(suite.attrib.get("errors", 0))
-        suite_skipped = int(suite.attrib.get("skipped", 0))
-        total += suite_tests
-        failed += suite_failures
-        errors += suite_errors
-        skipped += suite_skipped
-
-        for testcase in suite.findall("testcase"):
-            name = testcase.attrib.get("name", "unknown")
-            for tag in ("failure", "error"):
-                elem = testcase.find(tag)
-                if elem is not None:
-                    msg = elem.attrib.get("message") or (elem.text or "").strip()
-                    failures.append(FailureDetail(test_name=name, message=msg[:2000]))
-
-    passed = max(0, total - failed - errors - skipped)
+    total, passed, failed, errors, skipped, records = parse_junit_xml_records(junit_path)
+    failures = [FailureDetail(**rec) for rec in records]
     return total, passed, failed, errors, skipped, failures
 
 

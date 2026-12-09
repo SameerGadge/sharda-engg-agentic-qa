@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 from pathlib import Path
 import re
+import tokenize
 
 from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import QAState
@@ -34,20 +36,74 @@ Strict Requirements:
 11. Only use selectors grounded in the provided PageInventory and TestPlan."""
 
 _PW_CAMEL_METHOD_RE = re.compile(r"\.(not_)?to([A-Z][A-Za-z0-9_]*)\(")
+_PW_TOKEN_METHOD_RE = re.compile(r"^(not_)?to([A-Z][A-Za-z0-9_]*)$")
+
+
+def _to_snake_method(neg: str, suffix: str) -> str:
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", suffix)
+    snake = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", snake).lower()
+    snake = re.sub(r"_+", "_", snake).strip("_")
+    return f"{neg}to_{snake}"
 
 
 def _normalize_playwright_assertions(code: str) -> str:
-    """Rewrite camelCase or mixed-case Playwright expect() methods to snake_case."""
+    """Rewrite camelCase or mixed-case Playwright expect() methods to snake_case without mutating strings."""
+    try:
+        raw_tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
+    except tokenize.TokenError:
+        lines = []
+        for line in code.splitlines(keepends=True):
+            if "expect(" in line:
+                line = _PW_CAMEL_METHOD_RE.sub(
+                    lambda m: f".{_to_snake_method(m.group(1) or '', m.group(2))}(",
+                    line,
+                )
+            lines.append(line)
+        return "".join(lines)
 
-    def _repl(match: re.Match[str]) -> str:
-        neg = match.group(1) or ""
-        suffix = match.group(2)
-        snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", suffix)
-        snake = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", snake).lower()
-        snake = re.sub(r"_+", "_", snake).strip("_")
-        return f".{neg}to_{snake}("
+    ignored = {
+        tokenize.ENCODING,
+        tokenize.NL,
+        tokenize.NEWLINE,
+        tokenize.COMMENT,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+    }
+    tokens = [tok for tok in raw_tokens if tok.type not in ignored]
+    if not tokens:
+        return code
 
-    return _PW_CAMEL_METHOD_RE.sub(_repl, code)
+    line_offsets: list[int] = [0]
+    for line in code.splitlines(keepends=True):
+        line_offsets.append(line_offsets[-1] + len(line))
+
+    replacements: list[tuple[int, int, str]] = []
+    for idx in range(1, len(tokens) - 1):
+        prev_tok, tok, next_tok = tokens[idx - 1], tokens[idx], tokens[idx + 1]
+        if (
+            tok.type == tokenize.NAME
+            and prev_tok.type == tokenize.OP
+            and prev_tok.string == "."
+            and next_tok.type == tokenize.OP
+            and next_tok.string == "("
+        ):
+            match = _PW_TOKEN_METHOD_RE.match(tok.string)
+            if match:
+                start = line_offsets[tok.start[0] - 1] + tok.start[1]
+                end = line_offsets[tok.end[0] - 1] + tok.end[1]
+                replacements.append((start, end, _to_snake_method(match.group(1) or "", match.group(2))))
+
+    if not replacements:
+        return code
+
+    parts: list[str] = []
+    cursor = 0
+    for start, end, repl in replacements:
+        parts.append(code[cursor:start])
+        parts.append(repl)
+        cursor = end
+    parts.append(code[cursor:])
+    return "".join(parts)
 
 
 def _find_script_issues(code: str) -> list[str]:
@@ -147,7 +203,11 @@ def writer_node(state: QAState) -> QAState:
         code = _normalize_playwright_assertions(
             _strip_code_fences(_extract_message_text(llm.invoke(repair_prompt)))
         )
-        ast.parse(code)
+        try:
+            ast.parse(code)
+        except SyntaxError:
+            # Keep the repaired output so executor + triager can record test_generation_error cleanly.
+            pass
 
     out_dir = Path(state["output_dir"])
     gen_dir = out_dir / "generated_tests"

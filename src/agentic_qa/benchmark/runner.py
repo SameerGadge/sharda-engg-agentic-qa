@@ -15,17 +15,16 @@ from langchain_core.callbacks import UsageMetadataCallbackHandler
 
 from agentic_qa.benchmark.mutations import (
     BENCHMARK_SCENARIOS,
-    MutationScenario,
     prepare_mutated_site,
 )
-from agentic_qa.dashboard import collect_agentic_failures
 from agentic_qa.graph import build_phase2a_graph
 from agentic_qa.llm import DEFAULT_GEMINI_MODEL
 from agentic_qa.nodes.a11y import run_axe_scan
-from agentic_qa.nodes.executor import _parse_junit_xml, build_sandboxed_env
+from agentic_qa.nodes.executor import build_sandboxed_env
 from agentic_qa.nodes.healer import heal_test_file
 from agentic_qa.observability import langfuse_configured, langfuse_trace_scope, summarize_usage
 from agentic_qa.server import serve_fixtures
+from agentic_qa.utils import collect_agentic_failures, parse_junit_xml_records
 
 
 @dataclass
@@ -77,6 +76,10 @@ def _run_phase1_suite(
         str(junit_path),
         "--output",
         str(pw_out),
+        "--tracing",
+        "off",
+        "--screenshot",
+        "off",
     ]
     env = build_sandboxed_env()
     env["QA_FAST_TIMEOUT_MS"] = "3000"
@@ -88,8 +91,7 @@ def _run_phase1_suite(
         timeout=180,
         check=False,
     )
-    total, passed, failed, errors, _skipped, failures = _parse_junit_xml(junit_path)
-    failure_dicts = [{"test_name": f.test_name, "message": f.message} for f in failures]
+    total, passed, failed, errors, _skipped, failure_dicts = parse_junit_xml_records(junit_path)
     return total, passed, failed + errors, failure_dicts
 
 
@@ -195,9 +197,13 @@ def run_benchmark(
     if not scenarios:
         raise ValueError(f"No benchmark scenarios matched filter: {scenario_filter}")
 
-    # Ensure baseline always runs first if present so baseline a11y IDs are known
+    # Ensure baseline always runs first if present; otherwise measure clean fixtures once for a11y diffing.
     scenarios.sort(key=lambda s: 0 if s.category == "baseline" else 1)
     baseline_a11y_ids: set[str] | None = None
+    if not any(s.category == "baseline" for s in scenarios):
+        with serve_fixtures(fixtures_dir) as clean_url:
+            baseline_a11y = run_axe_scan(clean_url)
+            baseline_a11y_ids = {v.id for v in baseline_a11y.violations}
     results: list[ScenarioResult] = []
 
     compiled_graph = build_phase2a_graph() if run_agentic else None

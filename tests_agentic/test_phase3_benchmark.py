@@ -71,3 +71,44 @@ def test_deterministic_and_a11y_benchmark_against_fixtures(tmp_path: Path) -> No
     assert (tmp_path / "bench" / "benchmark_report.md").is_file()
     saved = json.loads((tmp_path / "bench" / "benchmark_results.json").read_text(encoding="utf-8"))
     assert saved["summary"]["detection_rate_combined"] == 1.0
+
+
+def test_benchmark_filtered_scenario_computes_clean_baseline_a11y_and_disables_traces(
+    tmp_path: Path,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_subproc(cmd, **_kw):
+        seen_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0)
+
+    def fake_axe(url: str):
+        if "clean" in url:
+            return SimpleNamespace(violations=[SimpleNamespace(id="color-contrast")])
+        return SimpleNamespace(
+            violations=[SimpleNamespace(id="color-contrast"), SimpleNamespace(id="image-alt")]
+        )
+
+    urls = iter(["http://127.0.0.1:9001/clean", "http://127.0.0.1:9002/mutated"])
+    with (
+        patch("agentic_qa.benchmark.runner.serve_fixtures", side_effect=lambda _d: nullcontext(next(urls))),
+        patch("agentic_qa.benchmark.runner.run_axe_scan", side_effect=fake_axe),
+        patch("agentic_qa.benchmark.runner.subprocess.run", side_effect=fake_subproc),
+        patch("agentic_qa.benchmark.runner.parse_junit_xml_records", return_value=(16, 16, 0, 0, 0, [])),
+    ):
+        payload = run_benchmark(
+            fixtures_dir=Path("fixtures"),
+            output_dir=tmp_path / "filtered_bench",
+            run_agentic=False,
+            scenario_filter=["missing_alt_text"],
+        )
+
+    scen = payload["scenarios"][0]
+    assert scen["new_a11y_violations"] == ["image-alt"]
+    assert scen["a11y_detected"] is True
+    assert "--tracing" in seen_cmds[0] and "off" in seen_cmds[0]
+    assert "--screenshot" in seen_cmds[0] and "off" in seen_cmds[0]

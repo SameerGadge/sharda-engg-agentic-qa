@@ -14,20 +14,7 @@ from agentic_qa.models import (
     QAState,
     ViewportMetrics,
 )
-from agentic_qa.utils import is_first_party_url
-
-
-def _record_console_error(msg, base_url: str, sink: list[str]) -> None:
-    if msg.type != "error":
-        return
-    loc_url = (msg.location or {}).get("url", "")
-    if loc_url and not is_first_party_url(loc_url, base_url):
-        return
-    if not loc_url and any(
-        host in msg.text for host in ("google.com", "gstatic.com", "googleapis.com", "cloudflare")
-    ):
-        return
-    sink.append(msg.text)
+from agentic_qa.utils import is_first_party_url, record_first_party_console_error
 
 
 def _collect_viewport_metrics(page: Page, width: int, height: int) -> ViewportMetrics:
@@ -62,7 +49,7 @@ def explore_site(
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.on(
                 "console",
-                lambda msg: _record_console_error(msg, base_url, console_errors),
+                lambda msg: record_first_party_console_error(msg, base_url, console_errors),
             )
             page.on(
                 "response",

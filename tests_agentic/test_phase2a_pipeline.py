@@ -339,3 +339,83 @@ def test_quiet_http_server_suppresses_broken_pipe_only(capsys) -> None:
         except RuntimeError:
             srv.handle_error(None, ("127.0.0.1", 12345))
         mock_super.assert_called_once()
+
+
+def test_writer_preserves_js_methods_and_survives_unrepaired_syntax(tmp_path: Path) -> None:
+    from agentic_qa.nodes.writer import _normalize_playwright_assertions, writer_node
+
+    src = (
+        "from playwright.sync_api import Page, expect\n"
+        "def test_advisory_text(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        '    txt = page.evaluate("() => document.body.innerText.toLowerCase().toString()")\n'
+        "    expect(page.locator('h1')).toBeVisible()\n"
+        "    assert len(txt) > 0\n"
+    )
+    normalized = _normalize_playwright_assertions(src)
+    assert ".toLowerCase()" in normalized
+    assert ".toString()" in normalized
+    assert ".to_be_visible()" in normalized
+
+    bad_syntax = "def test_advisory_broken(:\n    pass\n"
+    calls = iter([SimpleNamespace(content=bad_syntax), SimpleNamespace(content=bad_syntax)])
+    fake_llm = SimpleNamespace(invoke=lambda _prompt: next(calls))
+    with patch("agentic_qa.nodes.writer.build_gemini_llm", return_value=fake_llm):
+        out = writer_node(
+            {
+                "output_dir": str(tmp_path),
+                "plan": {"target_url": "http://127.0.0.1:8000", "summary": "s", "cases": []},
+                "inventory": {},
+            }
+        )
+    assert Path(out["generated_test_path"]).is_file()
+    assert "test_advisory_broken" in out["generated_test_code"]
+
+
+def test_triager_blocks_issue_on_test_generation_error_and_console_filter(tmp_path: Path) -> None:
+    from agentic_qa.utils import record_first_party_console_error
+
+    fake_report = qa_models.TriageReport(
+        overall_status="test_generation_error",
+        summary="Generated code failed syntax check.",
+        findings=[
+            qa_models.TriagedFinding(
+                test_name="collection",
+                classification="test_flaky_or_broken_script",
+                severity="low",
+                root_cause="SyntaxError",
+                suggested_fix="Fix syntax",
+            )
+        ],
+        should_open_issue=True,
+    )
+    fake_structured = SimpleNamespace(invoke=lambda _prompt, **_kw: fake_report)
+    fake_llm = SimpleNamespace(with_structured_output=lambda _cls: fake_structured)
+    with patch("agentic_qa.nodes.triager.build_gemini_llm", return_value=fake_llm):
+        out = triager_node(
+            {
+                "output_dir": str(tmp_path),
+                "plan": {"target_url": "http://127.0.0.1:8000", "summary": "s", "cases": []},
+                "execution": {"exit_code": 2, "failed": 0, "errors": 1},
+                "generated_test_code": "def test_x(): pass",
+            }
+        )
+    assert out["triage"]["should_open_issue"] is False
+
+    sink: list[str] = []
+    record_first_party_console_error(
+        SimpleNamespace(type="error", location={}, text="Uncaught inline error"),
+        "http://127.0.0.1:8000",
+        sink,
+    )
+    record_first_party_console_error(
+        SimpleNamespace(type="error", location={}, text="Blocked by google.com policy"),
+        "http://127.0.0.1:8000",
+        sink,
+    )
+    record_first_party_console_error(
+        SimpleNamespace(type="error", location={"url": "https://maps.google.com/a.js"}, text="Map err"),
+        "http://127.0.0.1:8000",
+        sink,
+    )
+    assert sink == ["Uncaught inline error"]

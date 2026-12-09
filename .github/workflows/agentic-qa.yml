@@ -57,7 +57,7 @@ jobs:
             --target "${{ inputs.target || 'fixtures' }}" \
             --fixtures fixtures \
             --output-dir artifacts/phase2a \
-            --model "${{ github.event.inputs.model || 'gemini-3.5-flash-lite' }}"
+            --model "${{ inputs.model || 'gemini-3.5-flash-lite' }}"
 
       - name: Run Phase 2B Extensions
         if: ${{ inputs.run_phase2b }}
@@ -70,7 +70,7 @@ jobs:
             --target "${{ inputs.target || 'fixtures' }}" \
             --fixtures fixtures \
             --output-dir artifacts/phase2b \
-            --model "${{ github.event.inputs.model || 'gemini-3.5-flash-lite' }}"
+            --model "${{ inputs.model || 'gemini-3.5-flash-lite' }}"
 
       - name: Upload Phase 2 artifacts
         if: always()

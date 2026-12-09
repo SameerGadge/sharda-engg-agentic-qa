@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
 from typing import Any
 
@@ -52,6 +53,32 @@ def _repo_relative_path(target_file: Path) -> Path:
 
 
 def _create_draft_pr(rel_target: Path, patch_text: str, pr_body_path: Path, title: str) -> str:
+    status_proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    if status_proc.stdout.strip():
+        raise RuntimeError(
+            "Refusing to create Draft PR with uncommitted changes in the working tree."
+        )
+
+    orig_branch_proc = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    orig_ref = orig_branch_proc.stdout.strip()
+    if orig_ref == "HEAD":
+        orig_ref = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
     branch = f"heal/selector-drift-{int(time.time())}"
     subprocess.run(["git", "checkout", "-b", branch], check=True, capture_output=True, text=True)
     try:
@@ -87,7 +114,7 @@ def _create_draft_pr(rel_target: Path, patch_text: str, pr_body_path: Path, titl
         )
         return proc.stdout.strip()
     finally:
-        subprocess.run(["git", "checkout", "-"], check=False, capture_output=True, text=True)
+        subprocess.run(["git", "checkout", orig_ref], check=False, capture_output=True, text=True)
 
 
 def heal_test_file(
@@ -155,12 +182,33 @@ def heal_test_file(
     invoke_cfg: RunnableConfig | None = {"callbacks": callbacks} if callbacks else None
     proposal: HealProposal = structured_llm.invoke(prompt, config=invoke_cfg)
 
-    if proposal.old_selector and proposal.old_selector in original_code:
+    if (
+        proposal.old_selector
+        and proposal.old_selector in original_code
+        and proposal.new_selector.strip()
+    ):
         candidate_code = original_code.replace(
             proposal.old_selector, proposal.new_selector
         ).rstrip() + "\n"
-    else:
+    elif proposal.updated_code.strip():
         candidate_code = proposal.updated_code.rstrip() + "\n"
+    else:
+        result = HealResult(
+            attempted=True,
+            healed=False,
+            verified_passing=False,
+            target_file=str(target_file),
+            old_selector=proposal.old_selector,
+            new_selector=proposal.new_selector,
+            rationale=(
+                "Healer could not locate `old_selector` in target file and returned no `updated_code`."
+            ),
+        )
+        (healer_dir / "heal_summary.json").write_text(
+            json.dumps(result.model_dump(), indent=2), encoding="utf-8"
+        )
+        return result
+
     try:
         ast.parse(candidate_code)
     except SyntaxError as exc:
@@ -178,20 +226,22 @@ def heal_test_file(
         )
         return result
 
-    candidate_path = healer_dir / f"healed_{target_file.name}"
-    candidate_path.write_text(candidate_code, encoding="utf-8")
-    if has_sibling_conftest:
-        shutil.copy2(target_file.parent / "conftest.py", healer_dir / "conftest.py")
+    with tempfile.TemporaryDirectory(prefix="sharda_heal_") as tmp_heal_dir:
+        tmp_heal_path = Path(tmp_heal_dir)
+        candidate_path = tmp_heal_path / target_file.name
+        candidate_path.write_text(candidate_code, encoding="utf-8")
+        if has_sibling_conftest:
+            shutil.copy2(target_file.parent / "conftest.py", tmp_heal_path / "conftest.py")
 
-    after_exec = run_sandboxed_pytest(
-        test_file=candidate_path,
-        base_url=base_url,
-        output_dir=healer_dir / "after",
-        use_conftest=has_sibling_conftest,
-        stream_output=stream_output,
-        headed=headed,
-        slow_mo=slow_mo,
-    )
+        after_exec = run_sandboxed_pytest(
+            test_file=candidate_path,
+            base_url=base_url,
+            output_dir=healer_dir / "after",
+            use_conftest=has_sibling_conftest,
+            stream_output=stream_output,
+            headed=headed,
+            slow_mo=slow_mo,
+        )
     verified_passing = (
         after_exec.exit_code == 0
         and after_exec.passed > 0

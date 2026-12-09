@@ -106,3 +106,56 @@ def test_phase2b_graph_and_reporter(tmp_path: Path) -> None:
     summary = json.loads((tmp_path / "phase2b_summary.json").read_text(encoding="utf-8"))
     assert summary["a11y_violations_count"] == 0
     assert summary["visual_status"] == "pass"
+
+
+def test_healer_rejects_empty_fallback_and_dirty_pr_tree(tmp_path: Path) -> None:
+    import pytest
+    from agentic_qa.models import ExecutionResult
+    from agentic_qa.nodes.healer import _create_draft_pr
+
+    broken_test = tmp_path / "test_bad.py"
+    broken_test.write_text(
+        "def test_ok(page, base_url):\n    page.goto(base_url)\n",
+        encoding="utf-8",
+    )
+    fake_exec = ExecutionResult(
+        exit_code=1,
+        total=1,
+        passed=0,
+        failed=1,
+        errors=0,
+        skipped=0,
+        duration_seconds=0.1,
+        test_file_path=str(broken_test),
+        junit_xml_path=str(tmp_path / "j.xml"),
+        stdout="FAILED",
+        stderr="",
+    )
+    fake_proposal = HealProposal(
+        old_selector="#missing-selector",
+        new_selector="#other-selector",
+        rationale="Could not replace cleanly.",
+        updated_code="",
+    )
+    fake_structured = SimpleNamespace(invoke=lambda _prompt, **_kw: fake_proposal)
+    fake_llm = SimpleNamespace(with_structured_output=lambda _cls: fake_structured)
+
+    with (
+        patch("agentic_qa.nodes.healer.run_sandboxed_pytest", return_value=fake_exec),
+        patch("agentic_qa.nodes.healer._fetch_live_html_snapshot", return_value="<html></html>"),
+        patch("agentic_qa.nodes.healer.build_gemini_llm", return_value=fake_llm),
+    ):
+        res = heal_test_file(
+            target_file=broken_test,
+            base_url="http://127.0.0.1:8000",
+            output_dir=tmp_path / "out",
+        )
+    assert res.attempted is True
+    assert res.healed is False
+    assert res.verified_passing is False
+    assert not (tmp_path / "out" / "healer" / "heal.patch").exists()
+
+    with patch("agentic_qa.nodes.healer.subprocess.run") as mock_run:
+        mock_run.return_value = SimpleNamespace(stdout=" M dirty.py\n")
+        with pytest.raises(RuntimeError, match="uncommitted changes"):
+            _create_draft_pr(Path("tests/test_a.py"), "diff", tmp_path / "body.md", "title")

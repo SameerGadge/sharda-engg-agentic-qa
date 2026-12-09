@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from agentic_qa.nodes.executor import _parse_junit_xml
+from agentic_qa.utils import collect_agentic_failures, parse_junit_xml_records
 
 
 MAX_HISTORY_ENTRIES = 30
@@ -36,7 +36,7 @@ def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
 def _read_phase1_junit(junit_path: Path | None) -> dict[str, Any] | None:
     if junit_path is None or not junit_path.is_file():
         return None
-    total, passed, failed, errors, skipped, failures = _parse_junit_xml(junit_path)
+    total, passed, failed, errors, skipped, failures = parse_junit_xml_records(junit_path)
     return {
         "total": total,
         "passed": passed,
@@ -44,52 +44,8 @@ def _read_phase1_junit(junit_path: Path | None) -> dict[str, Any] | None:
         "errors": errors,
         "skipped": skipped,
         "status": "passed" if (total > 0 and failed == 0 and errors == 0) else "failed",
-        "failures": [{"test_name": f.test_name, "message": f.message} for f in failures],
+        "failures": failures,
     }
-
-
-def collect_agentic_failures(
-    execution: dict[str, Any] | None,
-    triage: dict[str, Any] | None,
-) -> list[dict[str, Any]]:
-    """Merge Phase 2A execution failures with triage findings by test name."""
-    findings_by_name: dict[str, dict[str, Any]] = {}
-    for finding in (triage or {}).get("findings") or []:
-        name = str(finding.get("test_name") or "").strip()
-        if name:
-            findings_by_name[name] = finding
-
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for failure in (execution or {}).get("failures") or []:
-        name = str(failure.get("test_name") or "unknown").strip()
-        seen.add(name)
-        finding = findings_by_name.get(name) or findings_by_name.get(name.split("[", 1)[0]) or {}
-        if finding.get("test_name"):
-            seen.add(str(finding["test_name"]).strip())
-        merged.append(
-            {
-                "test_name": name,
-                "message": str(failure.get("message") or ""),
-                "classification": finding.get("classification"),
-                "severity": finding.get("severity"),
-                "root_cause": finding.get("root_cause"),
-            }
-        )
-
-    for name, finding in findings_by_name.items():
-        if name in seen or name.split("[", 1)[0] in {s.split("[", 1)[0] for s in seen}:
-            continue
-        merged.append(
-            {
-                "test_name": name,
-                "message": "",
-                "classification": finding.get("classification"),
-                "severity": finding.get("severity"),
-                "root_cause": finding.get("root_cause"),
-            }
-        )
-    return merged
 
 
 def _enrich_phase3_scenarios(
@@ -111,10 +67,8 @@ def _enrich_phase3_scenarios(
         if not s.get("phase1_failures"):
             junit_path = scen_dir / "phase1_junit.xml"
             if junit_path.is_file():
-                _, _, _, _, _, p1_fails = _parse_junit_xml(junit_path)
-                s["phase1_failures"] = [
-                    {"test_name": f.test_name, "message": f.message} for f in p1_fails
-                ]
+                _, _, _, _, _, p1_fails = parse_junit_xml_records(junit_path)
+                s["phase1_failures"] = p1_fails
 
         if not s.get("agentic_failures"):
             scen_exec = _read_json_if_exists(scen_dir / "phase2a" / "execution.json")
@@ -131,6 +85,8 @@ def build_dashboard_data(
     artifacts_dir: Path,
     phase1_junit: Path | None = None,
     previous_data_path: Path | None = None,
+    *,
+    append_history: bool = True,
 ) -> dict[str, Any]:
     """Collect Phase 1, 2A, 2B, and 3 JSON artifacts into a unified dashboard payload."""
     generated_at = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
@@ -152,6 +108,7 @@ def build_dashboard_data(
 
     p3_dir = artifacts_dir / "phase3"
     benchmark = _enrich_phase3_scenarios(_read_json_if_exists(p3_dir / "benchmark_results.json"), p3_dir)
+    enquiry_tests = _read_json_if_exists(artifacts_dir / "enquiry_tests" / "results.json")
 
     target_site = (
         (phase2a_summary or {}).get("base_url")
@@ -172,18 +129,19 @@ def build_dashboard_data(
                 history.append(normalized)
 
     bench_sum = (benchmark or {}).get("summary") or {}
-    history_entry = {
-        "timestamp": generated_at,
-        "target": target_site,
-        "phase1": f"{phase1['passed']}/{phase1['total']}" if phase1 else "n/a",
-        "phase2a_status": (phase2a_summary or {}).get("overall_status", "n/a"),
-        "a11y_violations": (phase2b_summary or {}).get("a11y_violations_count"),
-        "visual_status": (phase2b_summary or {}).get("visual_status", "n/a"),
-        "detection_rate": bench_sum.get("detection_rate_combined"),
-        "healing_accuracy": bench_sum.get("healing_accuracy"),
-    }
-    history.append(history_entry)
-    history = history[-MAX_HISTORY_ENTRIES:]
+    if append_history:
+        history_entry = {
+            "timestamp": generated_at,
+            "target": target_site,
+            "phase1": f"{phase1['passed']}/{phase1['total']}" if phase1 else "n/a",
+            "phase2a_status": (phase2a_summary or {}).get("overall_status", "n/a"),
+            "a11y_violations": (phase2b_summary or {}).get("a11y_violations_count"),
+            "visual_status": (phase2b_summary or {}).get("visual_status", "n/a"),
+            "detection_rate": bench_sum.get("detection_rate_combined"),
+            "healing_accuracy": bench_sum.get("healing_accuracy"),
+        }
+        history.append(history_entry)
+        history = history[-MAX_HISTORY_ENTRIES:]
 
     return {
         "generated_at": generated_at,
@@ -202,6 +160,7 @@ def build_dashboard_data(
             "personas": personas_report,
         },
         "phase3": benchmark,
+        "enquiry_tests": enquiry_tests,
         "history": history,
     }
 
@@ -564,6 +523,52 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     if not plan_items_html:
         plan_items_html = "<li class='muted'>No Phase 2A plan loaded.</li>"
 
+    # Enquiry Form CSV Dataset results
+    enq = data.get("enquiry_tests") or {}
+    enq_results = enq.get("results") or []
+    if enq:
+        enq_total = int(enq.get("total", len(enq_results)))
+        enq_passed = int(enq.get("passed", 0))
+        enq_failed = int(enq.get("failed", max(0, enq_total - enq_passed)))
+        enq_badge = _badge(
+            f"{enq_passed}/{enq_total} passed",
+            "ok" if enq_total > 0 and enq_failed == 0 else ("bad" if enq_failed > 0 else "neutral"),
+        )
+        enq_meta = (
+            f"Target: {enq.get('target', 'n/a')} · "
+            f"Dataset: {enq.get('dataset', 'n/a')} · "
+            f"Run: {_to_ist_timestamp(str(enq.get('generated_at', '')))} · "
+            f"{enq.get('duration_seconds', 0)}s"
+        )
+    else:
+        enq_badge = _badge("not run", "neutral")
+        enq_meta = "Run `agentic-enquiry-test run` or use `agentic-dashboard --serve` to test CSV datasets."
+
+    enq_rows_html = ""
+    for r in enq_results:
+        r_passed = bool(r.get("passed"))
+        status_badge = _badge("PASS" if r_passed else "FAIL", "ok" if r_passed else "bad")
+        exp_err = str(r.get("expected_error") or "")
+        act_err = str(r.get("actual_error") or "")
+        detail_txt = str(r.get("failure_reason") or "")
+        if not detail_txt and r_passed:
+            detail_txt = "WhatsApp opened" if int(r.get("wa_opened_count") or 0) == 1 else "Validation matched"
+        enq_rows_html += (
+            f'<tr data-enq-status="{"pass" if r_passed else "fail"}">'
+            f"<td><code>{html.escape(str(r.get('case_id', '')))}</code></td>"
+            f"<td>{html.escape(str(r.get('name', '')))}</td>"
+            f"<td><code>{html.escape(str(r.get('phone', '')))}</code></td>"
+            f"<td>{html.escape(exp_err) if exp_err else '<span class=\"muted\">valid submit</span>'}</td>"
+            f"<td>{html.escape(act_err) if act_err else '<span class=\"muted\">—</span>'}</td>"
+            f"<td>{status_badge}</td>"
+            f"<td class=\"small\">{html.escape(detail_txt)}</td>"
+            "</tr>\n"
+        )
+    if not enq_rows_html:
+        enq_rows_html = (
+            '<tr><td colspan="7" class="muted">No CSV enquiry dataset run recorded yet.</td></tr>'
+        )
+
     # History rows
     history_rows_html = ""
     for h in reversed(data.get("history") or []):
@@ -875,29 +880,41 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       font-size: 0.85rem;
     }}
     .pdf-btn:hover {{ filter: brightness(1.06); }}
+    .enquiry-panel {{
+      background: var(--th-bg);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 12px;
+      margin: 10px 0 14px;
+      display: grid;
+      gap: 10px;
+    }}
+    .enquiry-panel[hidden] {{ display: none; }}
+    .enquiry-controls {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }}
+    .enquiry-input, .enquiry-select, .enquiry-textarea {{
+      border: 1px solid var(--line);
+      background: var(--card);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font: inherit;
+      font-size: 0.85rem;
+    }}
+    .enquiry-input-sm {{ width: 78px; }}
+    .enquiry-textarea {{
+      width: 100%;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8rem;
+      resize: vertical;
+    }}
+    a.filter-btn {{ text-decoration: none; display: inline-block; }}
     @page {{ size: A4; margin: 10mm; }}
     @media print {{
-      :root, :root[data-theme="dark"] {{
-        --bg: #ffffff;
-        --card: #ffffff;
-        --text: #14213d;
-        --heading: #1b3154;
-        --muted: #5c6b82;
-        --line: #dde3ee;
-        --navy: #1b3154;
-        --header-bg: #1b3154;
-        --header-sub: #cbd5e1;
-        --th-bg: #f1f5f9;
-        --code-bg: #eef2f7;
-        --ok-bg: #e6f6ec;
-        --ok-fg: #146c38;
-        --warn-bg: #fff5db;
-        --warn-fg: #8a5800;
-        --bad-bg: #fde8e8;
-        --bad-fg: #9b1c1c;
-        --neu-bg: #eef2f7;
-        --neu-fg: #334155;
-      }}
       * {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
       body {{ background: #fff; color: #14213d; font-size: 11px; line-height: 1.38; }}
       .wrap {{ max-width: none; padding: 0; }}
@@ -1018,6 +1035,55 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
 
     {p3_failures_section_html}
 
+    <section class="card section" id="enquiry-csv-section">
+      <div class="section-head">
+        <h3>Enquiry Form CSV Dataset Tests <span id="enq-summary-badge">{enq_badge}</span></h3>
+        <div class="filters no-print" role="group" aria-label="Filter CSV enquiry rows">
+          <button type="button" class="filter-btn active" data-enq-filter="all">All</button>
+          <button type="button" class="filter-btn" data-enq-filter="pass">Passed</button>
+          <button type="button" class="filter-btn" data-enq-filter="fail">Failed</button>
+        </div>
+      </div>
+      <p class="small muted" id="enq-meta" style="margin: 0 0 10px;">{html.escape(enq_meta)}</p>
+
+      <div id="enquiry-interactive-panel" class="enquiry-panel no-print" hidden>
+        <div class="enquiry-controls">
+          <label class="small" for="csv-file-input">Upload CSV:</label>
+          <input id="csv-file-input" class="enquiry-input" type="file" accept=".csv,text/csv">
+          <a href="/api/enquiry/template" class="filter-btn" download="enquiry_template.csv">Download Template</a>
+          <button type="button" id="csv-download-btn" class="filter-btn" hidden>Download Current CSV</button>
+          <a href="/api/enquiry/results.csv" id="csv-results-link" class="filter-btn" download="enquiry_results.csv">Download Results CSV</a>
+        </div>
+        <div class="enquiry-controls">
+          <label class="small" for="csv-target-select">Target:</label>
+          <select id="csv-target-select" class="enquiry-select">
+            <option value="fixtures">Local Fixtures</option>
+            <option value="live">Live Site (read-only)</option>
+          </select>
+          <button type="button" id="csv-run-btn" class="pdf-btn">Run CSV Tests</button>
+          <span id="csv-status" class="small muted" role="status"></span>
+        </div>
+        <textarea id="csv-editor" class="enquiry-textarea" rows="5" placeholder="case_id,name,phone,expected_error&#10;valid-1,Ramesh Patil,9876543210,"></textarea>
+      </div>
+
+      <div class="table-scroll">
+        <table id="enquiry-csv-table">
+          <thead>
+            <tr>
+              <th>Case ID</th>
+              <th>Name</th>
+              <th>Phone</th>
+              <th>Expected Error</th>
+              <th>Actual Error</th>
+              <th>Status</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody id="enquiry-csv-tbody">{enq_rows_html}</tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="card section" id="history-section">
       <h3>Recent Run History</h3>
       <div class="table-scroll">
@@ -1087,9 +1153,19 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         }});
       }});
       function syncPills(scen, isOpen) {{
-        document.querySelectorAll('.fail-pill[data-scenario="' + scen + '"]').forEach(function (p) {{
-          p.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        document.querySelectorAll('.fail-pill[data-scenario]').forEach(function (p) {{
+          if (p.getAttribute('data-scenario') === scen) {{
+            p.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+          }}
         }});
+      }}
+      function findFailCard(scen) {{
+        for (var i = 0; i < failCards.length; i++) {{
+          if (failCards[i].getAttribute('data-scenario') === scen) {{
+            return failCards[i];
+          }}
+        }}
+        return null;
       }}
       failCards.forEach(function (card) {{
         card.addEventListener('toggle', function () {{
@@ -1099,7 +1175,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       document.querySelectorAll('.fail-pill[data-scenario]').forEach(function (pill) {{
         pill.addEventListener('click', function () {{
           var scen = pill.getAttribute('data-scenario');
-          var target = document.querySelector('.p3-scenario-fail[data-scenario="' + scen + '"]');
+          var target = findFailCard(scen);
           if (!target) return;
           target.open = !target.open;
           syncPills(scen, target.open);
@@ -1127,6 +1203,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       }}
       var baseDocTitle = document.title;
       var reopenedForPrint = [];
+      var printPrepared = false;
       function formatPrintTimestamp() {{
         var d = new Date();
         function pad(n) {{ return String(n).padStart(2, '0'); }}
@@ -1136,6 +1213,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         );
       }}
       function prepareForPrint() {{
+        if (printPrepared) return;
+        printPrepared = true;
         reopenedForPrint = [];
         document.querySelectorAll('details.fail-details, details.p3-scenario-fail').forEach(function (d) {{
           if (!d.open) {{
@@ -1149,6 +1228,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         reopenedForPrint.forEach(function (d) {{ d.open = false; }});
         reopenedForPrint = [];
         document.title = baseDocTitle;
+        printPrepared = false;
       }}
       window.addEventListener('beforeprint', prepareForPrint);
       window.addEventListener('afterprint', restoreAfterPrint);
@@ -1158,6 +1238,137 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
           prepareForPrint();
           window.print();
         }});
+      }}
+      function escHtml(s) {{
+        return String(s == null ? '' : s)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }}
+      var enqFilterButtons = document.querySelectorAll('.filter-btn[data-enq-filter]');
+      var activeEnqFilter = 'all';
+      function applyEnqFilter() {{
+        document.querySelectorAll('#enquiry-csv-tbody tr[data-enq-status]').forEach(function (tr) {{
+          var st = tr.getAttribute('data-enq-status');
+          tr.style.display = (activeEnqFilter === 'all' || st === activeEnqFilter) ? '' : 'none';
+        }});
+      }}
+      enqFilterButtons.forEach(function (btn) {{
+        btn.addEventListener('click', function () {{
+          enqFilterButtons.forEach(function (b) {{ b.classList.remove('active'); }});
+          btn.classList.add('active');
+          activeEnqFilter = btn.getAttribute('data-enq-filter');
+          applyEnqFilter();
+        }});
+      }});
+      function renderEnquiryResults(payload) {{
+        if (!payload || !Array.isArray(payload.results)) return;
+        var total = Number(payload.total || payload.results.length || 0);
+        var passed = Number(payload.passed || 0);
+        var failed = Number(payload.failed != null ? payload.failed : Math.max(0, total - passed));
+        var tone = (total > 0 && failed === 0) ? 'ok' : (failed > 0 ? 'bad' : 'neutral');
+        var badgeEl = document.getElementById('enq-summary-badge');
+        if (badgeEl) {{
+          badgeEl.innerHTML = '<span class="badge badge-' + tone + '">' + passed + '/' + total + ' passed</span>';
+        }}
+        var metaEl = document.getElementById('enq-meta');
+        if (metaEl) {{
+          metaEl.textContent =
+            'Target: ' + (payload.target || 'n/a') +
+            ' · Dataset: ' + (payload.dataset || 'n/a') +
+            ' · Run: ' + (payload.generated_at || '') +
+            ' · ' + (payload.duration_seconds || 0) + 's';
+        }}
+        var tbody = document.getElementById('enquiry-csv-tbody');
+        if (tbody) {{
+          if (!payload.results.length) {{
+            tbody.innerHTML = '<tr><td colspan="7" class="muted">No CSV enquiry dataset run recorded yet.</td></tr>';
+          }} else {{
+            tbody.innerHTML = payload.results.map(function (r) {{
+              var ok = !!r.passed;
+              var stBadge = '<span class="badge badge-' + (ok ? 'ok' : 'bad') + '">' + (ok ? 'PASS' : 'FAIL') + '</span>';
+              var expHtml = r.expected_error ? escHtml(r.expected_error) : '<span class="muted">valid submit</span>';
+              var actHtml = r.actual_error ? escHtml(r.actual_error) : '<span class="muted">—</span>';
+              var detail = r.failure_reason || (ok ? (Number(r.wa_opened_count || 0) === 1 ? 'WhatsApp opened' : 'Validation matched') : '');
+              return '<tr data-enq-status="' + (ok ? 'pass' : 'fail') + '">' +
+                '<td><code>' + escHtml(r.case_id) + '</code></td>' +
+                '<td>' + escHtml(r.name) + '</td>' +
+                '<td><code>' + escHtml(r.phone) + '</code></td>' +
+                '<td>' + expHtml + '</td>' +
+                '<td>' + actHtml + '</td>' +
+                '<td>' + stBadge + '</td>' +
+                '<td class="small">' + escHtml(detail) + '</td>' +
+                '</tr>';
+            }}).join('');
+            applyEnqFilter();
+          }}
+        }}
+      }}
+      var panel = document.getElementById('enquiry-interactive-panel');
+      var currentDatasetName = 'dashboard_dataset.csv';
+      if (panel && window.__DASHBOARD_INTERACTIVE__ === true) {{
+          panel.hidden = false;
+          var editor = document.getElementById('csv-editor');
+          var fileInput = document.getElementById('csv-file-input');
+          var runBtn = document.getElementById('csv-run-btn');
+          var dlBtn = document.getElementById('csv-download-btn');
+          var statusEl = document.getElementById('csv-status');
+          var targetEl = document.getElementById('csv-target-select');
+
+          if (fileInput) {{
+            fileInput.addEventListener('change', function () {{
+              var file = fileInput.files && fileInput.files[0];
+              if (!file) return;
+              currentDatasetName = file.name || 'uploaded.csv';
+              var reader = new FileReader();
+              reader.onload = function () {{
+                if (editor) editor.value = String(reader.result || '');
+                if (dlBtn) dlBtn.hidden = false;
+                if (statusEl) statusEl.textContent = 'Loaded ' + currentDatasetName;
+              }};
+              reader.readAsText(file);
+            }});
+          }}
+          if (editor && dlBtn) {{
+            editor.addEventListener('input', function () {{
+              dlBtn.hidden = !(editor.value || '').trim();
+            }});
+          }}
+          if (dlBtn && editor) {{
+            dlBtn.addEventListener('click', function () {{
+              var blob = new Blob([editor.value || ''], {{ type: 'text/csv;charset=utf-8' }});
+              var url = URL.createObjectURL(blob);
+              var a = document.createElement('a');
+              a.href = url;
+              a.download = currentDatasetName || 'enquiry_dataset.csv';
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              URL.revokeObjectURL(url);
+            }});
+          }}
+          if (runBtn) {{
+            runBtn.addEventListener('click', function () {{
+              var csvText = editor ? editor.value : '';
+              var target = targetEl ? targetEl.value : 'fixtures';
+              runBtn.disabled = true;
+              if (statusEl) statusEl.textContent = 'Running CSV tests against ' + target + '...';
+              fetch('/api/enquiry/run', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ csv_text: csvText, dataset_name: currentDatasetName, target: target }})
+              }}).then(function (r) {{ return r.json(); }}).then(function (data) {{
+                if (!data.ok) throw new Error(data.error || 'Run failed');
+                renderEnquiryResults(data.payload);
+                if (statusEl) statusEl.textContent = 'Done: ' + data.payload.passed + '/' + data.payload.total + ' passed.';
+              }}).catch(function (err) {{
+                if (statusEl) statusEl.textContent = 'Error: ' + err.message;
+              }}).finally(function () {{
+                runBtn.disabled = false;
+              }});
+            }});
+          }}
       }}
     }})();
   </script>
@@ -1202,6 +1413,8 @@ def generate_dashboard(
     output_dir: Path,
     phase1_junit: Path | None = None,
     pdf_path: Path | None = None,
+    *,
+    append_history: bool = True,
 ) -> Path:
     """Build dashboard_data.json and index.html (and optional PDF) inside *output_dir*."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1210,6 +1423,7 @@ def generate_dashboard(
         artifacts_dir=artifacts_dir,
         phase1_junit=phase1_junit,
         previous_data_path=data_path,
+        append_history=append_history,
     )
     data_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
@@ -1250,12 +1464,45 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional output path for the exported PDF report (implies --pdf).",
     )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Serve the interactive QA dashboard locally with CSV enquiry test upload/generation.",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host for --serve (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Bind port for --serve (default: 8000).",
+    )
+    parser.add_argument(
+        "--fixtures",
+        default="fixtures",
+        help="Path to local static mirror when running CSV tests against Local Fixtures in --serve mode.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     output_dir = Path(args.output_dir)
+    if args.serve:
+        from agentic_qa.dashboard_server import serve_dashboard
+
+        return serve_dashboard(
+            artifacts_dir=Path(args.artifacts_dir),
+            output_dir=output_dir,
+            host=args.host,
+            port=args.port,
+            fixtures_dir=Path(args.fixtures),
+            phase1_junit=Path(args.phase1_junit) if args.phase1_junit else None,
+        )
+
     pdf_path: Path | None = None
     if args.pdf_path:
         pdf_path = Path(args.pdf_path)

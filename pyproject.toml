@@ -27,6 +27,7 @@ agentic-qa = "agentic_qa.cli:main"
 agentic-benchmark = "agentic_qa.benchmark.runner:main"
 agentic-dashboard = "agentic_qa.dashboard:main"
 agentic-pipeline = "agentic_qa.pipeline:main"
+agentic-enquiry-test = "agentic_qa.enquiry_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

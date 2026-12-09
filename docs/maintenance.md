@@ -1,6 +1,6 @@
-# Phase 1 Maintenance & Reference Guide
+# Maintenance & Reference Guide
 
-This document describes every file, fixture, selector contract, and CI configuration implemented in Phase 1 so the suite can be updated safely as [https://sharda-engg.in](https://sharda-engg.in) evolves.
+This document describes every file, fixture, selector contract, and CI configuration across Phases 1–4A and the standalone Enquiry CSV runner so the suite can be updated safely as [https://sharda-engg.in](https://sharda-engg.in) evolves.
 
 ---
 
@@ -36,6 +36,8 @@ The target site embeds third-party resources (Google Maps iframe, Cloudflare ema
   - **`_on_request_failed`**: records failed requests on the first-party host, ignoring `ERR_ABORTED` from navigation/teardown.
   - **`_on_response`**: records first-party responses with HTTP status `>= 400`.
   - **`assert_clean()`**: fails the test if any of the four lists are non-empty.
+- **`_QuietThreadingHTTPServer` (`tests/conftest.py`, `src/agentic_qa/server.py`)**
+  - Suppresses client-disconnect socket tracebacks (`BrokenPipeError`, `ConnectionResetError`, `ConnectionAbortedError`) when Chromium aborts in-flight asset requests during test failures/teardown, while delegating unexpected server errors to `ThreadingHTTPServer.handle_error`.
 - **`diagnostics` & `home_page` fixtures**
   - `home_page` navigates to `base_url` with `wait_until="load"` and explicitly avoids `wait_until="networkidle"` (which stalls or flakes on Google Maps tiles and analytics beacons).
 
@@ -64,14 +66,16 @@ Validates `#enquiry-form` (`novalidate` JS-only validation) and the generated Wh
 | `WHATSAPP_NUMBER` | Target WhatsApp number (`"918975590977"`) matching `WHATSAPP_NUMBER` in `script.js` | Business WhatsApp number changes |
 | `_stub_window_open(page)` | Uses `page.add_init_script` (top-level JS statements, not an arrow wrapper) to record `window.open(url, target, features)` calls in `window.__openedWindows` | `script.js` switches from `window.open` to `location.href` |
 | `_get_opened_windows(page)` | Asserts `window.__openedWindows` is an array so a missing stub fails loudly instead of silently returning `[]` | — |
-| `test_enquiry_form_rejects_empty_and_whitespace_inputs` | 6 parametrized cases (empty and whitespace-only `name`/`phone`) assert `#form-error` is visible with `role="alert"` and text `"Please enter your name and phone number."`, and `window.open` is never called | Error text or validation rules in `script.js` change |
-| `test_enquiry_form_builds_exact_whatsapp_url_and_message` | 2 parametrized cases verify prior error clears on valid submit, `name`/`phone` are trimmed, empty `details` defaults to `"-"`, `target == "_blank"`, `features == "noopener"`, and URL matches `https://wa.me/918975590977?text=` with exact `encodeURIComponent` encoding (`quote(msg, safe="-_.!~*'()")`) | Form field names, select options, or message template in `script.js` change |
+| `test_enquiry_form_rejects_empty_and_whitespace_inputs` | 6 parametrized cases (empty and whitespace-only `name`/`phone`) assert field-specific `#form-error` text (`"Please enter your name."` or `"Please enter your phone number."`), `role="alert"`, `aria-invalid`, focus behavior, and that `window.open` is never called | Error text or precedence rules in `script.js` change |
+| `test_enquiry_form_rejects_invalid_names_and_indian_phones` | Verifies invalid names (`"A"`, `"Ramesh123"`, `"Ramesh@Patil"`, `"..Ramesh"`) and invalid Indian mobile numbers (`"987654321"`, `"5876543210"`, `"+1 9876543210"`, `"98765abc10"`) trigger exact error messages, `aria-invalid`, and focus without opening WhatsApp | `cleanName` / `normalisePhone` rules or error copy change |
+| `test_enquiry_form_accessibility_attributes_and_error_recovery` | Verifies `maxlength` (`60` / `20`), `placeholder="98765 43210"`, `aria-describedby="form-error"`, `"Phone (mobile)"` label, `#b42318` (`rgb(180, 35, 24)`) invalid border color, and name → phone → valid recovery | Form attributes, invalid CSS, or recovery behavior change |
+| `test_enquiry_form_builds_exact_whatsapp_url_and_message` | 3 parametrized cases (including whitespace-collapsed English, Devanagari Unicode `"रमेश पाटील"`, and `0`/`91`-prefixed phones) verify prior error clears on valid submit, phone normalizes to `+91 XXXXX XXXXX`, empty `details` defaults to `"-"`, `target == "_blank"`, `features == "noopener"`, and URL matches `https://wa.me/918975590977?text=` with exact `encodeURIComponent` encoding (`quote(msg, safe="-_.!~*'()")`) | Form field names, normalization, select options, or message template in `script.js` change |
 
 Expected WhatsApp message template verified by the test:
 ```text
 Enquiry from website
-Name: <trimmed name>
-Phone: <trimmed phone>
+Name: <cleaned name>
+Phone: +91 <5 digits> <5 digits>
 Work type: <selected type>
 Process: <selected service>
 Details: <details or '-'>
@@ -126,13 +130,14 @@ Validates contact links, media assets, and overall first-party runtime health.
 
 - **CLI ([`cli.py`](../src/agentic_qa/cli.py)):** `agentic-qa` supports `--target fixtures` (default, serves `fixtures/` locally on `127.0.0.1`) or `--target live` (`https://sharda-engg.in`, strictly read-only with `window.open` stubbed), and rejects arbitrary non-local `--base-url` targets unless `--allow-live-readonly` is passed.
 - **Phase 2A ([`graph.py`](../src/agentic_qa/graph.py)):** `explorer -> planner -> writer -> executor -> triager -> reporter` writes outputs to `artifacts/phase2a/`.
+  - `writer.py` normalizes Playwright `expect(...)` methods via Python `tokenize` (leaving JS inside string literals untouched) and hands post-repair syntax errors to `executor.py` / `triager.py` instead of crashing.
   - `executor.py` executes generated tests in a credential-scrubbed subprocess (`build_sandboxed_env` strips `GITHUB_TOKEN`, `GH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `*_TOKEN`).
-  - `triager.py` deterministically prevents opening issues unless `real_bug` or `selector_drift` (or `test_generation_error`) is found.
+  - `triager.py` deterministically prevents opening issues unless a `real_bug` or `selector_drift` finding is present (even if `overall_status == "test_generation_error"`).
 - **Phase 2B ([`phase2b_graph.py`](../src/agentic_qa/phase2b_graph.py)):** `a11y -> visual_reviewer -> (optional personas) -> healer -> phase2b_reporter` writes outputs to `artifacts/phase2b/`.
   - `a11y.py` runs `axe-core` with `options={"iframes": False}` to exclude the Google Maps iframe.
   - `visual_reviewer.py` sends desktop (`1280x800`), mobile closed (`375x812`), and mobile open nav screenshots to Gemini (`gemini-3.5-flash-lite`).
-  - `personas.py` (`--with-personas`) simulates walk-in and industrial buyer journeys with `window.open` stubbed.
-  - `healer.py` (`--heal-file`) verifies candidate patches via `run_sandboxed_pytest` before emitting `heal.patch` (and opens a Draft PR only with `--create-draft-pr`).
+  - `personas.py` (`--with-personas`) simulates walk-in and industrial buyer journeys with `window.open` stubbed and first-party console filtering matching `explorer.py`.
+  - `healer.py` (`--heal-file`) verifies candidate patches inside an isolated temp directory via `run_sandboxed_pytest`, guards against empty fallback diffs, and verifies a clean git working tree before creating a Draft PR with `--create-draft-pr`.
 - **Advisory CI ([`.github/workflows/agentic-qa.yml`](../.github/workflows/agentic-qa.yml)):** Separates `agentic-generate-and-run` (`contents: read`) from `report-advisory-issue` (`issues: write`, reads only `artifacts/phase2a/summary.json` and `issue_draft.md`).
 
 ---
@@ -140,19 +145,27 @@ Validates contact links, media assets, and overall first-party runtime health.
 ## 7. Phase 3 Evaluation Benchmark ([`src/agentic_qa/benchmark/`](../src/agentic_qa/benchmark/))
 
 - **[`mutations.py`](../src/agentic_qa/benchmark/mutations.py):** Non-destructively copies `fixtures/` to a temp directory per scenario (`baseline`, `broken_anchor`, `wrong_whatsapp_number`, `removed_required_check`, `missing_alt_text`, `broken_image_path`, `selector_drift_form_id`, `selector_drift_nav_toggle`).
-- **[`runner.py`](../src/agentic_qa/benchmark/runner.py):** Serves each mutated snapshot via `serve_fixtures()`, runs Phase 1 `pytest`, `axe-core` (`iframes: false`), Phase 2A LangGraph loop, and `Healer` on selector-drift scenarios. Writes `artifacts/phase3/benchmark_results.json` and `benchmark_report.md`.
+- **[`runner.py`](../src/agentic_qa/benchmark/runner.py):** Serves each mutated snapshot via `serve_fixtures()`, runs Phase 1 `pytest` (with `--tracing off --screenshot off` to avoid bloated trace artifacts), `axe-core` (`iframes: false`, computing baseline violations from clean `fixtures/` if `--scenarios` excludes `baseline`), Phase 2A LangGraph loop, and `Healer` on selector-drift scenarios. Writes `artifacts/phase3/benchmark_results.json` and `benchmark_report.md`.
 - **[`observability.py`](../src/agentic_qa/observability.py):** Tracks input/output/total tokens via `UsageMetadataCallbackHandler` and emits Langfuse OpenTelemetry spans/scores when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set (no-op otherwise).
 
 ---
 
-## 8. Phase 4A Static QA Dashboard ([`src/agentic_qa/dashboard.py`](../src/agentic_qa/dashboard.py))
+## 8. Phase 4A QA Dashboard ([`src/agentic_qa/dashboard.py`](../src/agentic_qa/dashboard.py), [`src/agentic_qa/dashboard_server.py`](../src/agentic_qa/dashboard_server.py))
 
-- Aggregates `artifacts/phase2a/`, `artifacts/phase2b/`, `artifacts/phase3/benchmark_results.json`, and optional `--phase1-junit` XML into `dashboard_data.json` (retaining up to 30 historical run entries) and a zero-dependency `index.html` with interactive benchmark category filters.
-- [`.github/workflows/dashboard.yml`](../.github/workflows/dashboard.yml) builds the dashboard manually via `workflow_dispatch`, uploads `qa-dashboard-site`, and deploys to GitHub Pages when `deploy_pages: true` is selected (requires public repo or paid GitHub plan).
+- Aggregates `artifacts/phase2a/`, `artifacts/phase2b/`, `artifacts/phase3/benchmark_results.json`, `artifacts/enquiry_tests/results.json`, and optional `--phase1-junit` XML into `dashboard_data.json` (using **IST** timestamps, recording `Target` per run, retaining up to 30 historical entries) and a zero-dependency `index.html` ordered ascending by phase (`Phase 2A -> Phase 2B -> Phase 3 -> Enquiry CSV -> Recent Run History`), visually separating expected bug detections from unexpected script errors and baseline false positives. Neither static generation nor `--serve` imports `[agentic]` packages (`pydantic`, `langgraph`, etc.).
+- `agentic-dashboard --serve` launches a local interactive HTTP server (`dashboard_server.py`) enforcing same-origin `application/json` POST checks, saving uploaded CSVs to `artifacts/enquiry_tests/uploads/`, and enabling CSV upload, inline editing, starter template download, and live execution against `Local Fixtures` or `Live Site (read-only)`.
+- [`.github/workflows/dashboard.yml`](../.github/workflows/dashboard.yml) installs base `.` dependencies, builds the dashboard manually via `workflow_dispatch`, uploads `qa-dashboard-site`, and deploys to GitHub Pages when `deploy_pages: true` is selected (requires public repo or paid GitHub plan).
 
 ---
 
-## 9. Common Maintenance Tasks
+## 9. Standalone Enquiry CSV Runner ([`src/agentic_qa/enquiry_tests.py`](../src/agentic_qa/enquiry_tests.py), [`enquiry_creation.py`](../src/agentic_qa/enquiry_creation.py), [`enquiry_cli.py`](../src/agentic_qa/enquiry_cli.py))
+
+- Keeps **CSV ingestion & execution** (`enquiry_tests.py`) separate from **CSV creation** (`enquiry_creation.py`) and independent from the Phase 1 CI gate and `[agentic]` dependencies (synthetic data generation will be added later as its own module).
+- Expects the 4-column CSV schema `case_id,name,phone,expected_error` (UTF-8 BOM-safe), allows arbitrary `expected_error` strings so site error copy updates fail cleanly in browser assertions, verifies field-specific `aria-invalid` on known validation errors, and writes `results.json` + `results.csv` to `artifacts/enquiry_tests/`.
+
+---
+
+## 10. Common Maintenance Tasks
 
 - **If the business phone or WhatsApp number changes on the live site:**
   Update `EXPECTED_TEL_HREF` / `EXPECTED_WA_HREF` in `tests/test_links_and_assets.py` and `WHATSAPP_NUMBER` in `tests/test_enquiry_form.py`.
