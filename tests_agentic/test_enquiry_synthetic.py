@@ -536,3 +536,170 @@ def test_main_dashboard_server_routes_to_enquiry_lab(tmp_path: Path) -> None:
 
     assert _safe_csv_filename('bad"name\r\n.csv') == "bad_name_.csv"
     assert _safe_csv_filename("..\\..\\evil.csv") == "evil.csv"
+
+
+def test_synthetic_label_mismatches_are_logged_and_surfaced(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import logging
+
+    # 1. Direct _postprocess_cases logs warnings and records mismatches_out
+    raw_cases = [
+        enquiry_tests.EnquiryTestCase("mm-1", "रर", "7823456190", enquiry_tests.ERR_INVALID_NAME),
+        enquiry_tests.EnquiryTestCase("mm-ok", "Vikram Kulkarni", "9823456190", ""),
+    ]
+    mismatches: list[dict[str, str]] = []
+    with caplog.at_level(logging.WARNING, logger="agentic_qa.enquiry_synthetic"):
+        cleaned = enquiry_synthetic._postprocess_cases(raw_cases, mismatches_out=mismatches)
+    assert cleaned[0].expected_error == ""
+    assert len(mismatches) == 1
+    assert mismatches[0]["case_id"] == "mm-1"
+    assert mismatches[0]["model_expected_error"] == enquiry_tests.ERR_INVALID_NAME
+    assert mismatches[0]["mirror_expected_error"] == ""
+    assert any("Synthetic label mismatch for mm-1" in rec.message for rec in caplog.records)
+
+    # 2. generate_synthetic_cases + CLI + Enquiry Lab HTML surface mismatches
+    fake_raw_json = json.dumps(
+        {
+            "cases": [
+                {
+                    "case_id": "mm-cli-1",
+                    "name": "Vikram..Joshi",
+                    "phone": "8765432109",
+                    "expected_error": enquiry_tests.ERR_INVALID_NAME,
+                },
+                {
+                    "case_id": "mm-cli-2",
+                    "name": "Meera Nair",
+                    "phone": "9876543210",
+                    "expected_error": "",
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+    artifacts_dir = tmp_path / "artifacts"
+    history_dir = artifacts_dir / "enquiry_tests"
+    out_csv = history_dir / "generated" / "mm.csv"
+
+    with patch.object(
+        enquiry_synthetic,
+        "call_synthetic_model",
+        return_value=(
+            fake_raw_json,
+            {"input_tokens": 50, "output_tokens": 50, "total_tokens": 100},
+            "gemini-3.5-flash-lite",
+        ),
+    ):
+        rc = enquiry_synthetic.main(
+            [
+                "--rows",
+                "2",
+                "--languages",
+                "Hindi",
+                "--output",
+                str(out_csv),
+                "--history-dir",
+                str(history_dir),
+            ]
+        )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "1 row(s) had model expected_error mismatches" in captured.err
+    assert "mm-cli-1" in captured.err
+
+    history = enquiry_tests.load_enquiry_history(history_dir)
+    assert len(history) == 1
+    assert history[0]["results"]["label_mismatches_count"] == 1
+    assert history[0]["results"]["label_mismatches"][0]["case_id"] == "mm-cli-1"
+
+    lab_html = enquiry_dashboard.render_enquiry_lab_html(
+        enquiry_dashboard.build_enquiry_lab_data(artifacts_dir)
+    )
+    assert "1 label mismatch" in lab_html
+
+
+def test_show_prompt_seed_alignment_api_timeout_and_concurrent_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import re
+
+    # M2: call_synthetic_model passes explicit timeout to interactions.create
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    captured_kwargs: dict = {}
+
+    class _TimeoutCheckInteractions:
+        def create(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return SimpleNamespace(
+                output_text='{"cases": []}',
+                usage=SimpleNamespace(total_input_tokens=1, total_output_tokens=1, total_tokens=2),
+            )
+
+    class _TimeoutCheckClient:
+        def __init__(self, api_key: str) -> None:
+            self.interactions = _TimeoutCheckInteractions()
+
+    import google.genai as real_genai
+
+    with patch.object(real_genai, "Client", _TimeoutCheckClient):
+        enquiry_synthetic.call_synthetic_model(prompt="p", model_name="gemini-3.5-flash")
+    assert captured_kwargs["timeout"] == enquiry_synthetic.DEFAULT_API_TIMEOUT_SECONDS
+
+    # M8: --show-prompt prints the exact same Variation seed sent to call_synthetic_model
+    sent_prompts: list[str] = []
+    fake_raw = json.dumps(
+        {"cases": [{"case_id": "s1", "name": "Vikram Kulkarni", "phone": "9876543210", "expected_error": ""}]}
+    )
+
+    def fake_call(**kw):
+        sent_prompts.append(kw["prompt"])
+        return fake_raw, {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20}, "gemini-3.5-flash"
+
+    with patch.object(enquiry_synthetic, "call_synthetic_model", side_effect=fake_call):
+        rc = enquiry_synthetic.main(
+            [
+                "--rows",
+                "1",
+                "--languages",
+                "Hindi",
+                "--show-prompt",
+                "--no-history",
+                "--output",
+                str(tmp_path / "out.csv"),
+            ]
+        )
+    assert rc == 0
+    printed = capsys.readouterr().out
+    printed_seed = re.search(r"Variation seed: `([^`]+)`", printed)
+    sent_seed = re.search(r"Variation seed: `([^`]+)`", sent_prompts[0])
+    assert printed_seed is not None and sent_seed is not None
+    assert printed_seed.group(1) == sent_seed.group(1)
+
+    # M2: concurrent append_enquiry_history calls do not lose updates
+    hist_dir = tmp_path / "concurrent_hist"
+    errors: list[Exception] = []
+
+    def worker(idx: int) -> None:
+        try:
+            enquiry_tests.append_enquiry_history(
+                hist_dir,
+                {"run_id": f"t-{idx}", "kind": "test", "parameters": {}, "results": {}},
+                max_entries=50,
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert errors == []
+    saved = enquiry_tests.load_enquiry_history(hist_dir)
+    assert len(saved) == 12
+    assert {r["run_id"] for r in saved} == {f"t-{i}" for i in range(12)}

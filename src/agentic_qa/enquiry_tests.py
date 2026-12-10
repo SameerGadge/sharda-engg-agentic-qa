@@ -1,17 +1,25 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
+import io
 import json
-import os
 from pathlib import Path
-import tempfile
+import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 import uuid
 
 from playwright.sync_api import sync_playwright
+
+from agentic_qa.utils import IST, atomic_write_text
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 
 WHATSAPP_NUMBER = "918975590977"
@@ -23,11 +31,28 @@ ERR_INVALID_PHONE = (
 )
 
 CSV_COLUMNS = ("case_id", "name", "phone", "expected_error")
-IST = timezone(timedelta(hours=5, minutes=30))
 ENQUIRY_HISTORY_FILENAME = "history.json"
 MAX_ENQUIRY_HISTORY = 50
 _NAME_ERROR_SET = frozenset({ERR_MISSING_NAME, ERR_INVALID_NAME})
 _PHONE_ERROR_SET = frozenset({ERR_MISSING_PHONE, ERR_INVALID_PHONE})
+_HISTORY_THREAD_LOCK = threading.Lock()
+
+
+@contextmanager
+def _history_file_lock(history_dir: Path) -> Iterator[None]:
+    """Serialize read-modify-write updates to history.json across threads and processes."""
+    history_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = history_dir / ".history.lock"
+    with _HISTORY_THREAD_LOCK:
+        if fcntl is None:
+            yield
+            return
+        with lock_path.open("a+", encoding="utf-8") as lock_handle:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 def load_enquiry_history(history_dir: str | Path = "artifacts/enquiry_tests") -> list[dict[str, Any]]:
@@ -46,19 +71,7 @@ def load_enquiry_history(history_dir: str | Path = "artifacts/enquiry_tests") ->
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    """Atomically replace *path* so concurrent readers never observe partial writes."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(text)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(path, text)
 
 
 def append_enquiry_history(
@@ -69,16 +82,16 @@ def append_enquiry_history(
 ) -> list[dict[str, Any]]:
     """Append a run entry (with parameters & results) to *history_dir*/history.json."""
     out_dir = Path(history_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    history = load_enquiry_history(out_dir)
-    history.append(dict(entry))
-    if max_entries > 0:
-        history = history[-max_entries:]
-    _atomic_write_text(
-        out_dir / ENQUIRY_HISTORY_FILENAME,
-        json.dumps({"runs": history}, indent=2, ensure_ascii=False),
-    )
-    return history
+    with _history_file_lock(out_dir):
+        history = load_enquiry_history(out_dir)
+        history.append(dict(entry))
+        if max_entries > 0:
+            history = history[-max_entries:]
+        _atomic_write_text(
+            out_dir / ENQUIRY_HISTORY_FILENAME,
+            json.dumps({"runs": history}, indent=2, ensure_ascii=False),
+        )
+        return history
 
 
 @dataclass
@@ -323,10 +336,8 @@ def run_enquiry_csv(
         "phone_aria_invalid",
         "failure_reason",
     ]
-    import io
-
     csv_buf = io.StringIO()
-    writer = csv.DictWriter(csv_buf, fieldnames=result_cols)
+    writer = csv.DictWriter(csv_buf, fieldnames=result_cols, lineterminator="\n")
     writer.writeheader()
     writer.writerows(results)
     _atomic_write_text(out_dir / "results.csv", csv_buf.getvalue())

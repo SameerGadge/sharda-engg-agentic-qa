@@ -56,15 +56,30 @@ def test_triager_prevents_issue_for_script_errors(tmp_path: Path) -> None:
 def test_sandboxed_env_strips_tokens_and_keys() -> None:
     dirty = {
         "PATH": "/usr/bin",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PLAYWRIGHT_BROWSERS_PATH": "/tmp/pw",
+        "PLAYWRIGHT_API_KEY": "secret_pw_key",
+        "QA_FAST_TIMEOUT_MS": "3000",
         "GITHUB_TOKEN": "ghp_secret",
         "GH_TOKEN": "gho_secret",
         "GEMINI_API_KEY": "AIza_secret",
         "GOOGLE_API_KEY": "AIza_secret2",
+        "OPENAI_API_KEY": "sk-secret",
+        "AWS_SECRET_ACCESS_KEY": "aws_secret",
+        "DB_PASSWORD": "pw",
+        "SSH_AUTH_SOCK": "/tmp/ssh.sock",
         "CUSTOM_API_TOKEN": "tok_secret",
-        "SAFE_VAR": "ok",
+        "UNRELATED_HOST_VAR": "drop_me",
     }
     clean = build_sandboxed_env(dirty)
-    assert clean == {"PATH": "/usr/bin", "SAFE_VAR": "ok"}
+    assert clean == {
+        "PATH": "/usr/bin",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PLAYWRIGHT_BROWSERS_PATH": "/tmp/pw",
+        "QA_FAST_TIMEOUT_MS": "3000",
+    }
 
 
 def test_cli_refuses_non_local_url_without_flag() -> None:
@@ -75,6 +90,15 @@ def test_cli_refuses_non_local_url_without_flag() -> None:
 def test_cli_target_selects_fixtures_or_live(tmp_path: Path) -> None:
     with patch("agentic_qa.cli.explorer_node") as mock_exp:
         mock_exp.return_value = {"inventory": {"mobile_metrics": {}}}
+
+        rc_default = cli.main(["--explore-only", "--output-dir", str(tmp_path / "default")])
+        assert rc_default == 0
+        assert mock_exp.call_args[0][0]["base_url"].startswith("http://127.0.0.1:")
+
+        rc_live_flag = cli.main(["--live", "--explore-only", "--output-dir", str(tmp_path / "live_flag")])
+        assert rc_live_flag == 0
+        assert mock_exp.call_args[0][0]["base_url"] == cli.LIVE_SITE_URL
+
         rc_live = cli.main(["--target", "live", "--explore-only", "--output-dir", str(tmp_path / "live")])
         assert rc_live == 0
         assert mock_exp.call_args[0][0]["base_url"] == cli.LIVE_SITE_URL
@@ -82,6 +106,9 @@ def test_cli_target_selects_fixtures_or_live(tmp_path: Path) -> None:
         rc_fix = cli.main(["--target", "fixtures", "--explore-only", "--output-dir", str(tmp_path / "fix")])
         assert rc_fix == 0
         assert mock_exp.call_args[0][0]["base_url"].startswith("http://127.0.0.1:")
+
+    assert cli.main(["--live", "--target", "fixtures", "--explore-only"]) == 2
+    assert cli.main(["--live", "--base-url", "http://127.0.0.1:8000", "--explore-only"]) == 2
 
 
 def test_explorer_and_sandboxed_executor_against_fixtures(tmp_path: Path) -> None:
@@ -605,3 +632,380 @@ def test_executor_suppresses_base_url_deprecation_and_scroll_waits_for_lazy_imag
             assert page.evaluate("() => window.scrollY") == 0
         finally:
             browser.close()
+
+
+def test_executor_blocks_unsafe_code_clears_stale_junit_and_handles_timeout(tmp_path: Path) -> None:
+    from agentic_qa.nodes.writer import _find_script_issues
+    from agentic_qa.utils import find_unsafe_python_issues, parse_junit_xml_records
+
+    unsafe_code = (
+        "import os\n"
+        "from urllib import request\n"
+        "def test_advisory_steal() -> None:\n"
+        "    data = open('.env').read()\n"
+        "    assert eval('1') == 1 and data\n"
+    )
+    unsafe_issues = find_unsafe_python_issues(unsafe_code)
+    assert any("Disallowed import `os`" in m for m in unsafe_issues)
+    assert any("urllib" in m for m in unsafe_issues)
+    assert any("open()" in m for m in unsafe_issues)
+    assert any("eval()" in m for m in unsafe_issues)
+    assert any("Disallowed import `os`" in m for m in _find_script_issues(unsafe_code))
+
+    out_dir = tmp_path / "exec_sec"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stale_junit = out_dir / "junit.xml"
+    stale_junit.write_text(
+        '<testsuite tests="1" failures="0" errors="0" skipped="0"></testsuite>',
+        encoding="utf-8",
+    )
+    unsafe_file = tmp_path / "test_unsafe.py"
+    unsafe_file.write_text(unsafe_code, encoding="utf-8")
+
+    sec_res = run_sandboxed_pytest(
+        test_file=unsafe_file,
+        base_url="http://127.0.0.1:8000",
+        output_dir=out_dir,
+    )
+    assert sec_res.exit_code == 1
+    assert sec_res.errors == 1
+    assert sec_res.passed == 0
+    assert sec_res.failures[0].test_name == "security_policy"
+    assert not stale_junit.exists()
+
+    # Malformed JUnit XML is reported cleanly instead of raising ET.ParseError
+    bad_xml = tmp_path / "corrupt.xml"
+    bad_xml.write_text("<testsuite><unclosed>", encoding="utf-8")
+    total, passed, failed, errors, skipped, records = parse_junit_xml_records(bad_xml)
+    assert (total, passed, failed, errors, skipped) == (0, 0, 0, 1, 0)
+    assert records[0]["test_name"] == "junit_parse_error"
+
+    # Streaming and non-streaming timeouts terminate process group cleanly without hanging
+    hang_file = tmp_path / "test_hang.py"
+    hang_file.write_text(
+        "import subprocess, sys, time\n"
+        "def test_hang() -> None:\n"
+        "    # Spawn a grandchild inheriting stdout to verify process-group SIGKILL.\n"
+        "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "    time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    for stream in (False, True):
+        t_res = run_sandboxed_pytest(
+            test_file=hang_file,
+            base_url="http://127.0.0.1:8000",
+            output_dir=tmp_path / f"timeout_{stream}",
+            stream_output=stream,
+            enforce_ast_safety=False,
+            timeout=1,
+        )
+        assert t_res.exit_code == 124
+        assert t_res.errors == 1
+        assert t_res.failures[0].test_name == "execution_timeout"
+
+
+def test_ci_workflows_avoid_shell_injection_and_run_ruff_and_agentic_tests() -> None:
+    import re
+
+    workflows_dir = Path(".github/workflows")
+    for wf_path in sorted(workflows_dir.glob("*.yml")):
+        text = wf_path.read_text(encoding="utf-8")
+        # Ensure no run: block interpolates ${{ inputs.* }} directly into shell commands
+        in_run = False
+        run_indent = 0
+        for line in text.splitlines():
+            stripped = line.lstrip()
+            indent = len(line) - len(stripped)
+            if stripped.startswith("run:"):
+                in_run = True
+                run_indent = indent
+                inline = stripped[4:].strip()
+                assert not re.search(r"\$\{\{\s*inputs\.", inline), (
+                    f"Direct inputs interpolation in {wf_path}: {line}"
+                )
+                if inline not in {"|", ">", "|-", ">-"}:
+                    in_run = False
+                continue
+            if in_run:
+                if stripped and indent <= run_indent:
+                    in_run = False
+                else:
+                    assert not re.search(r"\$\{\{\s*inputs\.", line), (
+                        f"Direct inputs interpolation in {wf_path}: {line}"
+                    )
+
+    ci_text = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
+    assert "ruff check src tests tests_agentic" in ci_text
+    assert "pytest -v tests_agentic --noconftest -o addopts=\"\"" in ci_text
+
+
+def test_m1_m4_m6_m8_rotation_url_writer_triager_and_failure_merge(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import pytest
+    from agentic_qa import enquiry_cli, model_rotation
+    from agentic_qa.nodes.writer import (
+        _find_script_issues,
+        _normalize_playwright_assertions,
+        _strip_code_fences,
+        writer_node,
+    )
+    from agentic_qa.utils import (
+        collect_agentic_failures,
+        is_local_http_url,
+        record_first_party_console_error,
+    )
+
+    # M1: explicit "rotate" / "auto" overrides a single-model GEMINI_MODEL env var
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash")
+    assert model_rotation.resolve_model_pool(None) == ("gemini-3.5-flash",)
+    assert model_rotation.resolve_model_pool("rotate") == model_rotation.ROTATION_MODELS
+    assert model_rotation.resolve_model_pool("auto") == model_rotation.ROTATION_MODELS
+    monkeypatch.setenv("GEMINI_MODEL", "m1,m2")
+    assert model_rotation.resolve_model_pool("rotate") == ("m1", "m2")
+
+    # M4: reject file://localhost and None==None hostnames; case-insensitive 3p console filter
+    assert is_local_http_url("http://127.0.0.1:8000") is True
+    assert is_local_http_url("file://localhost/etc/passwd") is False
+    assert is_first_party_url("relative/path", "not-a-url") is False
+    assert cli.main(["--base-url", "file://localhost/etc/passwd", "--explore-only"]) == 2
+    assert enquiry_cli.main(["run", "--dataset", str(tmp_path / "x.csv"), "--base-url", "file://localhost/etc/passwd"]) == 2
+
+    sink: list[str] = []
+    record_first_party_console_error(
+        SimpleNamespace(type="error", location={}, text="Blocked by Cloudflare beacon"),
+        "http://127.0.0.1:8000",
+        sink,
+    )
+    assert sink == []
+
+    # M6: writer scopes expect() rewrites, preserves inner backticks, catches lowercase %2a, keeps valid syntax on bad repair
+    norm = _normalize_playwright_assertions(
+        "val = record.toDict()\n"
+        "other = get_obj().toString()\n"
+        "expect(page.locator('h1')).toBeVisible()\n"
+        "expect(page.locator('h2')).not_.toHaveText('x')\n"
+    )
+    assert "record.toDict()" in norm
+    assert "get_obj().toString()" in norm
+    assert "expect(page.locator('h1')).to_be_visible()" in norm
+    assert "expect(page.locator('h2')).not_.to_have_text('x')" in norm
+
+    fenced = '```py\ndef test_advisory_doc():\n    """```nested```"""\n    assert 1 == 1\n```'
+    stripped = _strip_code_fences(fenced)
+    assert '"""```nested```"""' in stripped
+    assert "assert 1 == 1" in stripped
+
+    lower_pct = (
+        "def test_advisory_pct():\n"
+        "    assert '%2a' in 'x'\n"
+    )
+    assert any("encodeURIComponent()" in issue for issue in _find_script_issues(lower_pct))
+
+    valid_with_soft_issue = (
+        "from playwright.sync_api import Page\n"
+        "def test_advisory_a(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='networkidle')\n"
+        "    assert True\n"
+    )
+    broken_repair = "def test_advisory_a(:\n    broken\n"
+    calls = iter([SimpleNamespace(content=valid_with_soft_issue), SimpleNamespace(content=broken_repair)])
+    fake_llm = SimpleNamespace(invoke=lambda _p: next(calls))
+    with patch("agentic_qa.nodes.writer.build_gemini_llm", return_value=fake_llm):
+        w_out = writer_node(
+            {
+                "output_dir": str(tmp_path / "writer_keep"),
+                "plan": {"target_url": "http://127.0.0.1:8000", "summary": "s", "cases": []},
+                "inventory": {},
+            }
+        )
+    assert "wait_until='networkidle'" in w_out["generated_test_code"]
+
+    # M6: triager overrides false 'healthy' on non-zero exit & raises clearly on None LLM output
+    false_healthy = qa_models.TriageReport(
+        overall_status="healthy",
+        summary="Oops",
+        findings=[],
+        should_open_issue=False,
+    )
+    fake_triage_llm = SimpleNamespace(
+        with_structured_output=lambda _cls: SimpleNamespace(invoke=lambda _p, **_kw: false_healthy)
+    )
+    with patch("agentic_qa.nodes.triager.build_gemini_llm", return_value=fake_triage_llm):
+        tr_out = triager_node(
+            {
+                "output_dir": str(tmp_path / "triager_override"),
+                "plan": {"target_url": "http://127.0.0.1:8000", "summary": "s", "cases": []},
+                "execution": {"exit_code": 2, "failed": 0, "errors": 1},
+                "generated_test_code": "def test_x(): pass",
+            }
+        )
+    assert tr_out["triage"]["overall_status"] == "test_generation_error"
+
+    none_llm = SimpleNamespace(
+        with_structured_output=lambda _cls: SimpleNamespace(invoke=lambda _p, **_kw: None)
+    )
+    with patch("agentic_qa.nodes.triager.build_gemini_llm", return_value=none_llm):
+        with pytest.raises(RuntimeError, match="no structured TriageReport"):
+            triager_node(
+                {
+                    "output_dir": str(tmp_path / "triager_none"),
+                    "plan": {"target_url": "http://127.0.0.1:8000", "summary": "s", "cases": []},
+                    "execution": {"exit_code": 0, "failed": 0, "errors": 0},
+                    "generated_test_code": "def test_x(): pass",
+                }
+            )
+
+    # M8: parametrized triage findings with distinct [...] params are not dropped
+    merged = collect_agentic_failures(
+        {"failures": [{"test_name": "test_form[a]", "message": "fail a"}]},
+        {
+            "findings": [
+                {"test_name": "test_form[a]", "classification": "real_bug", "severity": "high", "root_cause": "a"},
+                {"test_name": "test_form[b]", "classification": "real_bug", "severity": "medium", "root_cause": "b"},
+            ]
+        },
+    )
+    assert [m["test_name"] for m in merged] == ["test_form[a]", "test_form[b]"]
+
+    # M8: reporter issue_draft.md does not duplicate # <issue_title>
+    rep_out = reporter_node(
+        {
+            "base_url": "http://127.0.0.1:8000",
+            "output_dir": str(tmp_path / "rep"),
+            "publish_issue": False,
+            "plan": {
+                "target_url": "http://127.0.0.1:8000",
+                "summary": "s",
+                "cases": [
+                    {
+                        "id": "c1",
+                        "title": "t",
+                        "category": "functional",
+                        "priority": "low",
+                        "steps": ["s"],
+                        "expected_outcome": "e",
+                    }
+                ],
+            },
+            "execution": {
+                "exit_code": 0,
+                "total": 1,
+                "passed": 1,
+                "failed": 0,
+                "errors": 0,
+                "skipped": 0,
+                "duration_seconds": 0.5,
+                "test_file_path": "t.py",
+                "junit_xml_path": "j.xml",
+                "stdout": "",
+                "stderr": "",
+            },
+            "triage": {
+                "overall_status": "issues_found",
+                "summary": "Bug found",
+                "findings": [],
+                "should_open_issue": True,
+                "recommended_issue_title": "Unique Issue Title",
+                "recommended_issue_body": "### Details\nBroken link.",
+            },
+        }
+    )
+    draft_text = Path(rep_out["issue_draft_path"]).read_text(encoding="utf-8")
+    assert not draft_text.startswith("# Unique Issue Title")
+    assert "### Details\nBroken link." in draft_text
+
+
+def test_llm_failover_skips_shared_quota_bucket_and_persists_cooldown(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import pytest
+    from agentic_qa import model_rotation
+
+    cooldown_file = tmp_path / "cooldown.json"
+    monkeypatch.setenv("GEMINI_COOLDOWN_PATH", str(cooldown_file))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite")
+    model_rotation.reset_model_rotation()
+
+    invoked_models: list[str] = []
+    quota_429 = RuntimeError(
+        "429 RESOURCE_EXHAUSTED: {'quotaDimensions': {'location': 'global', 'model': 'gemini-3.6-flash'}, "
+        "'retryDelay': '4063s'}"
+    )
+
+    class _FakeChat:
+        def __init__(self, **kwargs) -> None:
+            self.model = kwargs["model"]
+            self.max_retries = kwargs["max_retries"]
+
+        def with_structured_output(self, schema, **_kw):
+            return _FakeStructured(self.model, schema)
+
+        def invoke(self, _prompt, **_kw):
+            invoked_models.append(self.model)
+            if self.model in {"gemini-3.5-flash", "gemini-3.6-flash"}:
+                raise quota_429
+            return SimpleNamespace(content=f"ok-from-{self.model}")
+
+    class _FakeStructured:
+        def __init__(self, model: str, schema) -> None:
+            self.model = model
+            self.schema = schema
+
+        def invoke(self, _prompt, **_kw):
+            invoked_models.append(self.model)
+            if self.model in {"gemini-3.5-flash", "gemini-3.6-flash"}:
+                raise quota_429
+            return {"ok_model": self.model}
+
+    with (
+        patch.object(qa_llm, "load_dotenv", return_value=True),
+        patch.object(qa_llm, "ChatGoogleGenerativeAI", side_effect=lambda **kw: _FakeChat(**kw)),
+    ):
+        # 1. Structured call starts on 3.5-flash, hits 429 naming 3.6-flash, skips 3.6-flash, succeeds on 3.5-flash-lite
+        llm = qa_llm.build_gemini_llm()
+        structured = llm.with_structured_output(qa_models.TestPlan)
+        out = structured.invoke("plan prompt")
+        assert out == {"ok_model": "gemini-3.5-flash-lite"}
+        assert invoked_models == ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
+
+        # Second invoke on same wrapper sticks to the healthy model without retrying 3.5-flash
+        out2 = structured.invoke("repair prompt")
+        assert out2 == {"ok_model": "gemini-3.5-flash-lite"}
+        assert invoked_models == ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash-lite"]
+
+        # 2. Cross-process cooldown persistence: clear in-memory cursor/dict, reload from disk
+        model_rotation._cooldown_until.clear()
+        model_rotation.reset_model_rotation(clear_cooldowns=False)
+        assert cooldown_file.is_file()
+        assert model_rotation.next_model_order()[0] == "gemini-3.5-flash-lite"
+
+        # New build_gemini_llm() immediately uses 3.5-flash-lite with zero 429s
+        invoked_models.clear()
+        llm_next = qa_llm.build_gemini_llm()
+        resp = llm_next.invoke("writer prompt")
+        assert resp.content == "ok-from-gemini-3.5-flash-lite"
+        assert invoked_models == ["gemini-3.5-flash-lite"]
+
+    # 3. Non-failover errors raise immediately without failover
+    model_rotation.reset_model_rotation()
+    bad_calls: list[str] = []
+
+    class _BadArgChat:
+        def __init__(self, **kwargs) -> None:
+            self.model = kwargs["model"]
+
+        def invoke(self, _prompt, **_kw):
+            bad_calls.append(self.model)
+            raise ValueError("Invalid request payload")
+
+    with (
+        patch.object(qa_llm, "load_dotenv", return_value=True),
+        patch.object(qa_llm, "ChatGoogleGenerativeAI", side_effect=lambda **kw: _BadArgChat(**kw)),
+    ):
+        with pytest.raises(ValueError, match="Invalid request payload"):
+            qa_llm.build_gemini_llm().invoke("prompt")
+    assert bad_calls == ["gemini-3.5-flash"]

@@ -103,9 +103,7 @@ def reporter_node(state: QAState) -> QAState:
 
     issue_title, issue_body = render_issue_draft(state["base_url"], execution, triage)
     issue_draft_path = out_dir / "issue_draft.md"
-    issue_draft_path.write_text(
-        f"# {issue_title}\n\n{issue_body}\n", encoding="utf-8"
-    )
+    issue_draft_path.write_text(f"{issue_body.rstrip()}\n", encoding="utf-8")
 
     issue_url: str | None = None
     if state.get("publish_issue") and triage.should_open_issue:

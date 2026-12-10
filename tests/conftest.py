@@ -35,38 +35,55 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
+        "--live",
+        action="store_true",
+        default=False,
+        help="Run read-only against the live site (https://sharda-engg.in) instead of local fixtures/.",
+    )
+    parser.addoption(
         "--target",
         action="store",
         choices=["fixtures", "live"],
         default=None,
         help="Target to test: 'fixtures' (local mirror, default) or 'live' (https://sharda-engg.in, read-only).",
     )
+    parser.addoption(
+        "--fixtures-dir",
+        action="store",
+        default=None,
+        help="Optional path to local static fixtures directory (defaults to repo fixtures/).",
+    )
 
 
 @pytest.fixture(scope="session")
 def base_url(request: pytest.FixtureRequest) -> Iterator[str]:
-    """Resolve test target from --target or --base-url (defaults to local fixtures/)."""
+    """Resolve test target from --live, --target, or --base-url (defaults to local fixtures/)."""
+    live_flag = bool(request.config.getoption("--live"))
     target = request.config.getoption("--target")
     explicit_url = request.config.getoption("--base-url")
+    custom_fixtures = request.config.getoption("--fixtures-dir")
 
-    if target and explicit_url:
-        raise pytest.UsageError("Pass either --target or --base-url, not both.")
+    if live_flag and target == "fixtures":
+        raise pytest.UsageError("Cannot combine --live with --target fixtures.")
+    if (live_flag or target) and explicit_url:
+        raise pytest.UsageError("Pass either --live/--target or --base-url, not both.")
 
     if explicit_url:
         yield explicit_url.rstrip("/")
         return
 
-    if target == "live":
+    if live_flag or target == "live":
         yield LIVE_SITE_URL
         return
 
-    if not FIXTURES_DIR.is_dir():
+    fixtures_dir = Path(custom_fixtures).resolve() if custom_fixtures else FIXTURES_DIR
+    if not fixtures_dir.is_dir():
         raise pytest.UsageError(
-            f"Local fixtures directory not found at {FIXTURES_DIR}. "
-            "Pass --target live or --base-url <url>."
+            f"Local fixtures directory not found at {fixtures_dir}. "
+            "Pass --live or --base-url <url>."
         )
 
-    handler = partial(_QuietHandler, directory=str(FIXTURES_DIR))
+    handler = partial(_QuietHandler, directory=str(fixtures_dir))
     server = _QuietThreadingHTTPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -87,7 +104,9 @@ def is_first_party_url(url: str, base_url: str) -> bool:
     base_parsed = urlparse(base_url)
     if parsed.scheme in {"data", "blob", "about"}:
         return False
-    return parsed.hostname == base_parsed.hostname
+    if not parsed.hostname or not base_parsed.hostname:
+        return False
+    return parsed.hostname.lower() == base_parsed.hostname.lower()
 
 
 @dataclass
@@ -114,8 +133,9 @@ class FirstPartyDiagnostics:
         # (or missing while not referencing third-party domains).
         if location_url and not is_first_party_url(location_url, self.base_url):
             return
+        text_lower = str(msg.text or "").lower()
         if not location_url and any(
-            host in msg.text
+            host in text_lower
             for host in ("google.com", "gstatic.com", "googleapis.com", "cloudflare")
         ):
             return

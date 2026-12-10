@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -26,11 +27,15 @@ from agentic_qa.enquiry_tests import (
     append_enquiry_history,
 )
 from agentic_qa.model_rotation import (
-    DEFAULT_GEMINI_MODEL,
     ROTATION_MODELS,
+    is_failover_error,
+    mark_model_rate_limited,
     next_model,
     next_model_order,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_SYNTHETIC_MODEL = "rotate"
@@ -38,6 +43,7 @@ SYNTHETIC_ROTATION_MODELS = ROTATION_MODELS
 DEFAULT_ROW_COUNT = 20
 MAX_ROW_COUNT = 200
 DEFAULT_TEMPERATURE = 0.7
+DEFAULT_API_TIMEOUT_SECONDS = 90.0
 
 DEFAULT_INDIC_LANGUAGES: tuple[str, ...] = (
     "Hindi",
@@ -179,6 +185,7 @@ class SyntheticGenerationResult:
     duration_seconds: float
     token_usage: dict[str, int]
     generated_at: str
+    label_mismatches: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -193,6 +200,8 @@ class SyntheticGenerationResult:
             "duration_seconds": self.duration_seconds,
             "token_usage": dict(self.token_usage),
             "generated_at": self.generated_at,
+            "label_mismatches_count": len(self.label_mismatches),
+            "label_mismatches": list(self.label_mismatches),
             "cases": [
                 {
                     "case_id": c.case_id,
@@ -621,8 +630,9 @@ def _postprocess_cases(
     cases: list[EnquiryTestCase],
     *,
     rng: random.Random | None = None,
+    mismatches_out: list[dict[str, str]] | None = None,
 ) -> list[EnquiryTestCase]:
-    """Enforce DOM maxlength, diversify repeated valid phones, and enforce exact script.js labels."""
+    """Enforce DOM maxlength, diversify repeated valid phones, and log/correct script.js label mismatches."""
     gen_rng = rng or random.Random()
     used_phones: set[str] = {c.phone for c in cases}
     seen_valid_norm_phones: set[str] = set()
@@ -639,6 +649,25 @@ def _postprocess_cases(
                 seen_valid_norm_phones.add(norm_phone)
 
         verified_error = evaluate_expected_error(name, phone)
+        if case.expected_error != verified_error:
+            mismatch = {
+                "case_id": case.case_id,
+                "name": name,
+                "phone": phone,
+                "model_expected_error": case.expected_error,
+                "mirror_expected_error": verified_error,
+            }
+            if mismatches_out is not None:
+                mismatches_out.append(mismatch)
+            logger.warning(
+                "Synthetic label mismatch for %s (name=%r, phone=%r): model expected %r, "
+                "script.js mirror expected %r (corrected to mirror expectation).",
+                case.case_id,
+                name,
+                phone,
+                case.expected_error,
+                verified_error,
+            )
         cleaned.append(
             EnquiryTestCase(
                 case_id=case.case_id,
@@ -650,7 +679,12 @@ def _postprocess_cases(
     return cleaned
 
 
-def _parse_generated_cases(raw_json_text: str, *, row_count: int) -> list[EnquiryTestCase]:
+def _parse_generated_cases(
+    raw_json_text: str,
+    *,
+    row_count: int,
+    mismatches_out: list[dict[str, str]] | None = None,
+) -> list[EnquiryTestCase]:
     cleaned_json = _strip_json_fences(raw_json_text)
     if not cleaned_json:
         raise ValueError("Model returned an empty response instead of JSON cases.")
@@ -688,7 +722,7 @@ def _parse_generated_cases(raw_json_text: str, *, row_count: int) -> list[Enquir
 
     if not cases:
         raise ValueError("No valid enquiry test rows could be parsed from model output.")
-    return _postprocess_cases(cases)
+    return _postprocess_cases(cases, mismatches_out=mismatches_out)
 
 
 def call_synthetic_model(
@@ -696,6 +730,7 @@ def call_synthetic_model(
     prompt: str,
     model_name: str | None = None,
     temperature: float | None = DEFAULT_TEMPERATURE,
+    timeout: float = DEFAULT_API_TIMEOUT_SECONDS,
 ) -> tuple[str, dict[str, int], str]:
     """Call Gemini Interactions API with structured JSON output and automatic model rotation/failover."""
     api_key = _get_gemini_api_key()
@@ -714,6 +749,7 @@ def call_synthetic_model(
     base_kwargs: dict[str, Any] = {
         "input": prompt,
         "store": False,
+        "timeout": timeout,
         "response_format": {
             "type": "text",
             "mime_type": "application/json",
@@ -725,22 +761,30 @@ def call_synthetic_model(
 
     interaction = None
     resolved_model = model_order[0]
-    transient_markers = ("429", "503", "504", "UNAVAILABLE", "DEADLINE_EXCEEDED", "RESOURCE_EXHAUSTED", "timed out")
+    skipped_same_bucket: set[str] = set()
     max_attempts = max(3, len(model_order))
     for attempt in range(max_attempts):
         candidate_model = model_order[attempt % len(model_order)]
+        if attempt > 0 and candidate_model in skipped_same_bucket:
+            if any(m not in skipped_same_bucket for m in model_order):
+                continue
         request_kwargs = {**base_kwargs, "model": candidate_model}
         try:
             interaction = client.interactions.create(**request_kwargs)
             resolved_model = candidate_model
             break
         except Exception as exc:
-            if attempt < max_attempts - 1 and any(marker in str(exc) for marker in transient_markers):
-                if len(model_order) == 1:
-                    time.sleep(2 * (attempt + 1))
-                continue
+            if is_failover_error(exc):
+                _delay, affected = mark_model_rate_limited(candidate_model, exc)
+                skipped_same_bucket.update(affected)
+                has_more = attempt < max_attempts - 1
+                if has_more and (len(model_order) == 1 or any(m not in skipped_same_bucket for m in model_order)):
+                    if len(model_order) == 1:
+                        time.sleep(2 * (attempt + 1))
+                    continue
             raise
-    assert interaction is not None
+    if interaction is None:
+        raise RuntimeError("Synthetic model call failed without returning an interaction response.")
     raw_text = str(getattr(interaction, "output_text", "") or "")
     usage = getattr(interaction, "usage", None)
     token_usage = {
@@ -786,7 +830,8 @@ def generate_synthetic_cases(
         model_name=model_name,
         temperature=validated_temp,
     )
-    cases = _parse_generated_cases(raw_text, row_count=count)
+    label_mismatches: list[dict[str, str]] = []
+    cases = _parse_generated_cases(raw_text, row_count=count, mismatches_out=label_mismatches)
     csv_text = cases_to_csv_text(cases)
     duration = round(time.monotonic() - t0, 2)
     generated_at = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
@@ -827,6 +872,8 @@ def generate_synthetic_cases(
                     "input_tokens": token_usage["input_tokens"],
                     "output_tokens": token_usage["output_tokens"],
                     "total_tokens": token_usage["total_tokens"],
+                    "label_mismatches_count": len(label_mismatches),
+                    "label_mismatches": label_mismatches[:25],
                 },
             },
         )
@@ -844,6 +891,7 @@ def generate_synthetic_cases(
         duration_seconds=duration,
         token_usage=token_usage,
         generated_at=generated_at,
+        label_mismatches=label_mismatches,
     )
 
 
@@ -926,12 +974,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    seed: str | None = None if args.prompt_only else uuid.uuid4().hex[:8]
     try:
         prompt = build_synthetic_prompt(
             row_count=args.rows,
             indic_languages=args.languages,
             edge_cases=args.edge_cases,
             extra_instructions=args.extra,
+            diversity_seed=seed,
         )
     except ValueError as exc:
         print(f"Invalid generator option: {exc}", file=sys.stderr)
@@ -952,6 +1002,7 @@ def main(argv: list[str] | None = None) -> int:
             temperature=args.temperature,
             output_path=args.output,
             history_dir=None if args.no_history else args.history_dir,
+            diversity_seed=seed,
         )
     except Exception as exc:
         print(f"Synthetic generation failed: {exc}", file=sys.stderr)
@@ -962,6 +1013,23 @@ def main(argv: list[str] | None = None) -> int:
         f"using {result.model} ({result.duration_seconds}s, "
         f"{result.token_usage.get('total_tokens', 0)} tokens) -> {result.output_path}"
     )
+    if result.label_mismatches:
+        print(
+            f"Warning: {len(result.label_mismatches)} row(s) had model expected_error mismatches "
+            "against the script.js validation mirror (corrected to mirror expectation):",
+            file=sys.stderr,
+        )
+        for m in result.label_mismatches[:10]:
+            print(
+                f"  - {m['case_id']}: model={m['model_expected_error']!r} -> "
+                f"mirror={m['mirror_expected_error']!r}",
+                file=sys.stderr,
+            )
+        if len(result.label_mismatches) > 10:
+            print(
+                f"  ... (+{len(result.label_mismatches) - 10} more)",
+                file=sys.stderr,
+            )
     return 0
 
 

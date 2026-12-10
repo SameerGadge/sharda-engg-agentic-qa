@@ -10,6 +10,7 @@ import tokenize
 
 from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import QAState
+from agentic_qa.utils import find_unsafe_python_issues
 
 WRITER_SYSTEM_PROMPT = """You are a senior Python SDET writing a standalone pytest-playwright test file.
 
@@ -40,7 +41,8 @@ Strict Requirements:
 14. `<select>` `<option>` tags omit explicit `value="..."` HTML attributes—verify dropdown options via `select_loc.locator("option").all_inner_texts()` (ALWAYS scope to `option`, NEVER call `.all_inner_texts()` directly on `<select>`, which returns one joined string), `.inner_text()`, or `.evaluate("el => el.value")`, NEVER `.get_attribute("value")` (which returns `None`).
 15. Form inputs (`input`, `select`, `textarea`) in `#enquiry-form` use valid HTML5 wrapping `<label>Text<input ...></label>` elements rather than `id` + `label[for=...]` or `aria-label`. When checking form label accessibility, assert `field.evaluate("el => (el.labels && el.labels.length > 0) || Boolean(el.closest('label')) || Boolean(el.getAttribute('aria-label'))")`—NEVER require `id`/`label[for]`/`aria-label` alone.
 16. Decorative icons in `.card-icon` inherit `aria-hidden="true"` from their parent `<div class="card-icon" aria-hidden="true">` (check `el.evaluate("el => Boolean(el.closest('[aria-hidden=\"true\"]'))")`, NEVER require `aria-hidden` directly on every `<svg>`), and decorative `<img>` elements (such as `images/favicon.svg`) use `alt=""` per WCAG—NEVER require `aria-hidden` or `role` on `<img>`.
-17. When verifying image loading (including lazy gallery images), scroll the image into view (`img.scroll_into_view_if_needed()`), wait for `expect(img).to_have_js_property("complete", True)`, and assert `img.evaluate("el => el.naturalWidth") > 0`."""
+17. When verifying image loading (including lazy gallery images), scroll the image into view (`img.scroll_into_view_if_needed()`), wait for `expect(img).to_have_js_property("complete", True)`, and assert `img.evaluate("el => el.naturalWidth") > 0`.
+18. ONLY import `playwright.sync_api`, `pytest`, and safe pure stdlib parsing modules (`re`, `json`, `urllib.parse`, `datetime`). NEVER import `os`, `sys`, `subprocess`, `pathlib`, `socket`, `urllib.request`, `dotenv`, or call `open()`, `eval()`, `exec()`, or `__import__()`."""
 
 _PW_CAMEL_METHOD_RE = re.compile(r"\.(not_)?to([A-Z][A-Za-z0-9_]*)\(")
 _PW_TOKEN_METHOD_RE = re.compile(r"^(not_)?to([A-Z][A-Za-z0-9_]*)$")
@@ -166,6 +168,37 @@ def _normalize_playwright_imports(code: str) -> str:
     return _apply_token_edits(code, edits)
 
 
+def _is_expect_receiver(tokens: list[tokenize.TokenInfo], dot_idx: int) -> bool:
+    """Return True if the `.` at *dot_idx* directly chains off `expect(...)` or `expect(...).not_`."""
+    pos = dot_idx - 1
+    if (
+        pos >= 2
+        and tokens[pos].type == tokenize.NAME
+        and tokens[pos].string == "not_"
+        and tokens[pos - 1].type == tokenize.OP
+        and tokens[pos - 1].string == "."
+    ):
+        pos -= 2
+    if pos < 1 or not (tokens[pos].type == tokenize.OP and tokens[pos].string == ")"):
+        return False
+    depth = 0
+    while pos >= 0:
+        tok = tokens[pos]
+        if tok.type == tokenize.OP:
+            if tok.string == ")":
+                depth += 1
+            elif tok.string == "(":
+                depth -= 1
+                if depth == 0:
+                    return (
+                        pos > 0
+                        and tokens[pos - 1].type == tokenize.NAME
+                        and tokens[pos - 1].string == "expect"
+                    )
+        pos -= 1
+    return False
+
+
 def _normalize_playwright_assertions(code: str) -> str:
     """Rewrite camelCase or mixed-case Playwright expect() methods to snake_case without mutating strings."""
     try:
@@ -202,6 +235,7 @@ def _normalize_playwright_assertions(code: str) -> str:
             and prev_tok.string == "."
             and next_tok.type == tokenize.OP
             and next_tok.string == "("
+            and _is_expect_receiver(tokens, idx - 1)
         ):
             match = _PW_TOKEN_METHOD_RE.match(tok.string)
             if match:
@@ -217,7 +251,7 @@ def _find_script_issues(code: str) -> list[str]:
     except SyntaxError as exc:
         return [f"SyntaxError: {exc}"]
 
-    issues: list[str] = []
+    issues: list[str] = list(find_unsafe_python_issues(code))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
             if node.module.startswith("playwright.") and node.module not in _VALID_PW_MODULES:
@@ -354,7 +388,7 @@ def _find_script_issues(code: str) -> list[str]:
                             reads_opened_windows = True
                     if ".submit()" in sub.value:
                         uses_dom_form_submit = True
-                    if any(tok in sub.value for tok in ("%21", "%28", "%29", "%27", "%2A")):
+                    if any(tok in sub.value.upper() for tok in ("%21", "%28", "%29", "%27", "%2A")):
                         checks_unreserved_pct = True
                     if "option" in sub.value.lower():
                         uses_option_locator = True
@@ -457,9 +491,18 @@ def _find_script_issues(code: str) -> list[str]:
 
 def _strip_code_fences(raw: str) -> str:
     text = raw.strip()
-    match = re.search(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL)
-    if match:
-        return match.group(1).strip() + "\n"
+    outer = re.match(
+        r"^```(?:python3?|py)?[ \t]*\r?\n(.*)\r?\n```[ \t]*$",
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if outer:
+        return outer.group(1).strip() + "\n"
+    open_match = re.search(r"```(?:python3?|py)?[ \t]*\r?\n", text, flags=re.IGNORECASE)
+    if open_match:
+        close_idx = text.rfind("```")
+        if close_idx > open_match.end():
+            return text[open_match.end() : close_idx].strip() + "\n"
     return text + "\n"
 
 
@@ -498,6 +541,11 @@ def writer_node(state: QAState) -> QAState:
 
     issues = _find_script_issues(code)
     if issues:
+        orig_parses = True
+        try:
+            ast.parse(code)
+        except SyntaxError:
+            orig_parses = False
         issue_bullets = "\n".join(f"- {issue}" for issue in issues)
         repair_prompt = (
             f"The generated pytest-playwright file has the following issue(s):\n"
@@ -506,12 +554,15 @@ def writer_node(state: QAState) -> QAState:
             f"and return ONLY valid Python code.\n\n"
             f"```python\n{code}\n```"
         )
-        code = _sanitize_generated_code(_extract_message_text(llm.invoke(repair_prompt)))
+        repaired = _sanitize_generated_code(_extract_message_text(llm.invoke(repair_prompt)))
         try:
-            ast.parse(code)
+            ast.parse(repaired)
+            code = repaired
         except SyntaxError:
-            # Keep the repaired output so executor + triager can record test_generation_error cleanly.
-            pass
+            # Never regress syntactically valid code into a SyntaxError during repair;
+            # if original was also invalid, keep repaired so executor/triager record test_generation_error.
+            if not orig_parses:
+                code = repaired
 
     out_dir = Path(state["output_dir"])
     gen_dir = out_dir / "generated_tests"

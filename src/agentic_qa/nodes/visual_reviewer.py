@@ -58,8 +58,13 @@ def capture_review_screenshots(
             mobile_page.screenshot(path=str(mobile_closed), full_page=False)
             captured.append(("mobile_375_closed", mobile_closed))
 
-            mobile_page.locator("button.nav-toggle").click()
-            mobile_page.wait_for_timeout(150)
+            nav_toggle = mobile_page.locator("button.nav-toggle")
+            if nav_toggle.count() > 0 and nav_toggle.first.is_visible():
+                try:
+                    nav_toggle.first.click(timeout=5000)
+                    mobile_page.locator("#site-nav.open").wait_for(state="visible", timeout=1500)
+                except Exception:
+                    pass
             mobile_open = screenshots_dir / "mobile_375_menu_open.png"
             mobile_page.screenshot(path=str(mobile_open), full_page=False)
             captured.append(("mobile_375_menu_open", mobile_open))
@@ -120,7 +125,9 @@ def visual_reviewer_node(state: QAState) -> QAState:
 
     llm = build_gemini_llm(model_name=state.get("model_name"))
     structured_llm = llm.with_structured_output(VisualReviewReport)
-    report: VisualReviewReport = structured_llm.invoke([HumanMessage(content=content)])
+    report: VisualReviewReport | None = structured_llm.invoke([HumanMessage(content=content)])
+    if report is None:
+        raise RuntimeError("Visual reviewer model returned no structured VisualReviewReport.")
     report.screenshots = [str(path) for _, path in captured]
 
     report_dict = report.model_dump()

@@ -652,3 +652,193 @@ def test_dashboard_save_pdf_print_guard_and_server_security(tmp_path: Path) -> N
     saved_dataset = Path(mock_run.call_args[0][0])
     assert saved_dataset.parent.name == "uploads"
     assert saved_dataset.name == "synthetic.csv"
+
+
+def test_dashboard_resilience_escaping_print_storage_and_server_hardening(tmp_path: Path) -> None:
+    import io
+    import threading
+    from unittest.mock import patch
+    from agentic_qa.dashboard_server import _DashboardRequestHandler
+
+    # M3: corrupt JSON, null numeric fields, HTML payloads in numeric/score fields
+    artifacts_root = tmp_path / "artifacts"
+    (artifacts_root / "phase2a").mkdir(parents=True, exist_ok=True)
+    (artifacts_root / "phase2a" / "triage.json").write_text("{not valid json", encoding="utf-8")
+    (artifacts_root / "phase2b").mkdir(parents=True, exist_ok=True)
+    (artifacts_root / "phase2b" / "a11y_report.json").write_text(
+        json.dumps({"violations": [{"id": "x", "impact": "serious", "help": "h", "nodes_count": "<img src=x onerror=1>", "targets": []}]}),
+        encoding="utf-8",
+    )
+    (artifacts_root / "phase2b" / "personas_report.json").write_text(
+        json.dumps({"results": [{"persona_name": "P", "viewport": "375x812", "goal_completed": True, "clarity_score": "<script>alert(1)</script>"}]}),
+        encoding="utf-8",
+    )
+    (artifacts_root / "phase3").mkdir(parents=True, exist_ok=True)
+    (artifacts_root / "phase3" / "benchmark_results.json").write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "total_tokens": None,
+                    "actual_free_tier_usd": None,
+                    "estimated_paid_equivalent_usd": None,
+                    "total_latency_seconds": None,
+                },
+                "scenarios": [
+                    {
+                        "scenario_id": "../../outside",
+                        "category": "bug",
+                        "total_tokens": None,
+                        "latency_seconds": None,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "dashboard"
+    html_path = dashboard.generate_dashboard(artifacts_root, out_dir)
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "<script>alert(1)</script>" not in html_text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_text
+    assert "<img src=x onerror=1>" not in html_text
+    assert "&lt;img src=x onerror=1&gt;" in html_text
+    assert "if (storeKey && !printPrepared)" in html_text
+
+    # M2: handler versioning, bool temperature rejection, non-csv/NUL dataset guard, 500 vs 400, artifact mtime
+    handler = _DashboardRequestHandler.__new__(_DashboardRequestHandler)
+    handler.artifacts_dir = artifacts_root
+    handler.output_dir = out_dir
+    handler.fixtures_dir = Path("fixtures")
+    handler.phase1_junit = None
+    handler.run_lock = threading.Lock()
+    handler.render_lock = threading.Lock()
+    sent: list[tuple[int, dict]] = []
+    handler._send_json = lambda payload, status=200: sent.append((int(status), payload))
+
+    # Reject boolean temperature (400) and non-string model (400)
+    for bad_body in (
+        {"row_count": 5, "temperature": True},
+        {"row_count": 5, "model": ["bad"]},
+    ):
+        raw = json.dumps(bad_body).encode("utf-8")
+        handler.headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
+        handler.rfile = io.BytesIO(raw)
+        handler._handle_generate()
+        assert sent[-1][0] == 400
+
+    # RuntimeError during generate returns 500 (not 400)
+    ok_body = json.dumps({"row_count": 5}).encode("utf-8")
+    handler.headers = {"Content-Type": "application/json", "Content-Length": str(len(ok_body))}
+    handler.rfile = io.BytesIO(ok_body)
+    with patch("agentic_qa.enquiry_synthetic.generate_synthetic_cases", side_effect=RuntimeError("API down")):
+        handler._handle_generate()
+    assert sent[-1][0] == 500
+
+    # Modified CSV with same dataset_name does not clobber existing upload
+    csv_v1 = "case_id,name,phone,expected_error\nc1,Ram,9876543210,\n"
+    csv_v2 = "case_id,name,phone,expected_error\nc2,Shyam,9876543210,\n"
+    saved_paths: list[Path] = []
+    for content in (csv_v1, csv_v2):
+        raw = json.dumps({"csv_text": content, "dataset_name": "edited.csv", "target": "fixtures"}).encode("utf-8")
+        handler.headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
+        handler.rfile = io.BytesIO(raw)
+        with patch("agentic_qa.dashboard_server.run_enquiry_csv", return_value={"total": 1, "passed": 1, "failed": 0}) as m_run:
+            handler._handle_run()
+            saved_paths.append(Path(m_run.call_args[0][0]))
+    assert saved_paths[0].name == "edited.csv"
+    assert saved_paths[1].name != "edited.csv"
+    assert saved_paths[0].read_text(encoding="utf-8") == csv_v1
+    assert saved_paths[1].read_text(encoding="utf-8") == csv_v2
+
+    # Non-CSV file and NUL byte in /api/enquiry/dataset return 404 cleanly
+    (artifacts_root / "enquiry_tests" / "uploads" / ".DS_Store").write_text("junk", encoding="utf-8")
+    for bad_q in ("uploads/.DS_Store", "uploads/bad%00.csv"):
+        handler.path = f"/api/enquiry/dataset?name={bad_q}"
+        handler.do_GET()
+        assert sent[-1][0] == 404
+
+    # _latest_artifact_mtime includes phase2a/execution.json and phase2b/a11y_report.json
+    exec_json = artifacts_root / "phase2a" / "execution.json"
+    exec_json.write_text("{}", encoding="utf-8")
+    assert handler._latest_artifact_mtime(include_main=True) >= exec_json.stat().st_mtime
+
+
+def test_dashboard_cli_defaults_to_dual_dashboards_and_static_only(tmp_path: Path) -> None:
+    import urllib.request
+    from unittest.mock import patch
+    from agentic_qa import dashboard_server
+
+    artifacts_root = _write_sample_artifacts(tmp_path / "artifacts")
+    p1_dir = artifacts_root / "phase1"
+    p1_dir.mkdir(parents=True, exist_ok=True)
+    junit_path = p1_dir / "junit.xml"
+    junit_path.write_text(
+        '<testsuite tests="1" failures="0" errors="0" skipped="0"><testcase name="test_ok"/></testsuite>',
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "dashboard"
+
+    # Default serves both dashboards and auto-detects artifacts/phase1/junit.xml.
+    with patch("agentic_qa.dashboard_server.serve_dashboards", return_value=0) as mock_both:
+        rc = dashboard.main(["--artifacts-dir", str(artifacts_root), "--output-dir", str(out_dir)])
+    assert rc == 0
+    mock_both.assert_called_once()
+    assert mock_both.call_args.kwargs["phase1_junit"] == junit_path
+    assert mock_both.call_args.kwargs["port"] == 8000
+    assert mock_both.call_args.kwargs["lab_port"] == 8010
+
+    # --no-lab serves only the Main QA Dashboard.
+    with patch("agentic_qa.dashboard_server.serve_dashboard", return_value=0) as mock_single:
+        rc_nolab = dashboard.main(
+            ["--no-lab", "--artifacts-dir", str(artifacts_root), "--output-dir", str(out_dir)]
+        )
+    assert rc_nolab == 0
+    mock_single.assert_called_once()
+    assert mock_single.call_args.kwargs["phase1_junit"] == junit_path
+
+    # --static-only builds index.html and exits without serving.
+    with (
+        patch("agentic_qa.dashboard_server.serve_dashboards", return_value=0) as mock_no_both,
+        patch("agentic_qa.dashboard_server.serve_dashboard", return_value=0) as mock_no_single,
+    ):
+        rc_static = dashboard.main(
+            ["--static-only", "--artifacts-dir", str(artifacts_root), "--output-dir", str(out_dir)]
+        )
+    assert rc_static == 0
+    assert (out_dir / "index.html").is_file()
+    mock_no_both.assert_not_called()
+    mock_no_single.assert_not_called()
+
+    # serve_dashboards starts both servers on ephemeral ports and shuts down cleanly on Ctrl+C.
+    orig_create = dashboard_server.create_dashboard_server
+    lab_server_holder: list[object] = []
+    lab_status: list[dict] = []
+
+    def _wrapped_create(*args, **kwargs):
+        srv = orig_create(*args, **kwargs)
+        if kwargs.get("ensure_main_dashboard", True):
+            def _fake_main_serve():
+                lab_port = lab_server_holder[0].server_address[1]
+                raw = urllib.request.urlopen(f"http://127.0.0.1:{lab_port}/api/enquiry/status", timeout=5).read()
+                lab_status.append(json.loads(raw.decode("utf-8")))
+                raise KeyboardInterrupt()
+
+            srv.serve_forever = _fake_main_serve  # type: ignore[method-assign]
+        else:
+            lab_server_holder.append(srv)
+        return srv
+
+    with patch.object(dashboard_server, "create_dashboard_server", side_effect=_wrapped_create):
+        rc_srv = dashboard_server.serve_dashboards(
+            artifacts_dir=artifacts_root,
+            output_dir=out_dir,
+            lab_output_dir=tmp_path / "enquiry_lab",
+            port=0,
+            lab_port=0,
+            fixtures_dir=Path("fixtures"),
+            phase1_junit=junit_path,
+        )
+    assert rc_srv == 0
+    assert lab_status == [{"interactive": True}]
+    assert (tmp_path / "enquiry_lab" / "enquiry_lab.html").is_file()

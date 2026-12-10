@@ -25,7 +25,8 @@ class StageResult:
 
 def build_pipeline_stages(
     *,
-    target: str = "fixtures",
+    live: bool = False,
+    target: str | None = None,
     fixtures: str = "fixtures",
     artifacts_dir: str = "artifacts",
     model: str | None = None,
@@ -40,6 +41,7 @@ def build_pipeline_stages(
     python_executable: str | None = None,
 ) -> list[PipelineStage]:
     """Build the ordered list of commands for the full QA pipeline."""
+    is_live = live or (target == "live")
     py = python_executable or sys.executable
     art = Path(artifacts_dir)
     phase1_junit = art / "phase1" / "junit.xml"
@@ -48,20 +50,23 @@ def build_pipeline_stages(
     phase3_dir = art / "phase3"
     dashboard_dir = art / "dashboard"
 
+    p1_cmd = [
+        py,
+        "-m",
+        "pytest",
+        "tests",
+        "-v",
+    ]
+    if is_live:
+        p1_cmd.append("--live")
+    elif fixtures != "fixtures":
+        p1_cmd.extend(["--fixtures-dir", fixtures])
+    p1_cmd.extend(["--junitxml", str(phase1_junit)])
+
     stages: list[PipelineStage] = [
         PipelineStage(
             name="Phase 1 (Deterministic Playwright)",
-            command=[
-                py,
-                "-m",
-                "pytest",
-                "tests",
-                "-v",
-                "--target",
-                target,
-                "--junitxml",
-                str(phase1_junit),
-            ],
+            command=p1_cmd,
         )
     ]
 
@@ -69,8 +74,7 @@ def build_pipeline_stages(
         py,
         "-m",
         "agentic_qa.cli",
-        "--target",
-        target,
+        *(["--live"] if is_live else []),
         "--fixtures",
         fixtures,
         "--output-dir",
@@ -96,8 +100,7 @@ def build_pipeline_stages(
             "-m",
             "agentic_qa.cli",
             "--phase2b",
-            "--target",
-            target,
+            *(["--live"] if is_live else []),
             "--fixtures",
             fixtures,
             "--output-dir",
@@ -138,6 +141,7 @@ def build_pipeline_stages(
         py,
         "-m",
         "agentic_qa.dashboard",
+        "--static-only",
         "--artifacts-dir",
         str(art),
         "--output-dir",
@@ -220,18 +224,26 @@ def run_pipeline(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentic-pipeline",
-        description="Run the full QA pipeline (Phases 1, 2A, 2B, 3, and 4A dashboard) in one go.",
+        description=(
+            "Run the full QA pipeline (Phases 1, 2A, 2B, 3, and 4A) against local fixtures/ "
+            "(or live site with --live) and launch both interactive dashboards by default."
+        ),
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Run Phases 1, 2A, and 2B read-only against https://sharda-engg.in (default: local fixtures/).",
     )
     parser.add_argument(
         "--target",
         choices=["fixtures", "live"],
-        default="fixtures",
-        help="Target for Phases 1, 2A, and 2B: 'fixtures' (default) or 'live' (read-only).",
+        default=None,
+        help="Backward-compatible target selector: 'fixtures' (default) or 'live' (shorthand: --live).",
     )
     parser.add_argument(
         "--fixtures",
         default="fixtures",
-        help="Path to local static site mirror for Phases 2A, 2B, and 3.",
+        help="Path to local static site mirror for Phases 1, 2A, 2B, and 3.",
     )
     parser.add_argument(
         "--artifacts-dir",
@@ -288,13 +300,40 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional output path for the exported PDF report (implies --pdf).",
     )
+    parser.add_argument(
+        "--no-serve",
+        action="store_true",
+        help="Exit after generating dashboard artifacts instead of starting both interactive dashboard servers.",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host for the interactive dashboards (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Bind port for Main QA Dashboard (default: 8000).",
+    )
+    parser.add_argument(
+        "--lab-port",
+        type=int,
+        default=8010,
+        help="Bind port for standalone Enquiry Lab dashboard (default: 8010).",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.live and args.target == "fixtures":
+        print("Cannot combine --live with --target fixtures.", file=sys.stderr)
+        return 2
+
+    is_live = args.live or (args.target == "live")
     stages = build_pipeline_stages(
-        target=args.target,
+        live=is_live,
         fixtures=args.fixtures,
         artifacts_dir=args.artifacts_dir,
         model=args.model,
@@ -323,11 +362,28 @@ def main(argv: list[str] | None = None) -> int:
         if r.returncode != 0:
             failed += 1
         print(f"  - {r.name}: {label} ({r.duration_seconds}s)", flush=True)
+    art = Path(args.artifacts_dir)
     print(
         f"Completed {len(results)}/{len(stages)} stages in {total_elapsed}s | "
-        f"dashboard={Path(args.artifacts_dir) / 'dashboard' / 'index.html'}",
+        f"dashboard={art / 'dashboard' / 'index.html'}",
         flush=True,
     )
+
+    if not args.no_serve and not (args.fail_fast and failed):
+        from agentic_qa.dashboard_server import serve_dashboards
+
+        phase1_junit = art / "phase1" / "junit.xml"
+        serve_dashboards(
+            artifacts_dir=art,
+            output_dir=art / "dashboard",
+            lab_output_dir=art / "enquiry_lab",
+            host=args.host,
+            port=args.port,
+            lab_port=args.lab_port,
+            fixtures_dir=Path(args.fixtures),
+            phase1_junit=phase1_junit if phase1_junit.is_file() else None,
+        )
+
     return 1 if failed else 0
 
 

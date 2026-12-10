@@ -62,6 +62,35 @@ def test_cli_refuses_non_local_base_url_without_flag(tmp_path: Path) -> None:
         ["run", "--dataset", str(tmpl), "--base-url", "https://sharda-engg.in"]
     )
     assert rc == 2
+    assert enquiry_cli.main(["run", "--dataset", str(tmpl), "--live", "--target", "fixtures"]) == 2
+    assert enquiry_cli.main(["run", "--dataset", str(tmpl), "--live", "--base-url", "http://127.0.0.1:8000"]) == 2
+
+
+def test_cli_live_flag_and_default_fixtures(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    tmpl = tmp_path / "tmpl.csv"
+    enquiry_creation.write_template_csv(tmpl)
+    fake_payload = {
+        "target": enquiry_cli.LIVE_SITE_URL,
+        "total": 1,
+        "passed": 1,
+        "failed": 0,
+        "duration_seconds": 0.1,
+        "results": [],
+    }
+    with patch("agentic_qa.enquiry_cli.run_enquiry_csv", return_value=fake_payload) as mock_run:
+        rc_default = enquiry_cli.main(["run", "--dataset", str(tmpl), "--output-dir", str(tmp_path / "out_def")])
+        assert rc_default == 0
+        assert mock_run.call_args[0][1].startswith("http://127.0.0.1:")
+        assert mock_run.call_args.kwargs["run_params"] == {"target_mode": "fixtures"}
+
+        rc_live = enquiry_cli.main(
+            ["run", "--dataset", str(tmpl), "--live", "--output-dir", str(tmp_path / "out_live")]
+        )
+        assert rc_live == 0
+        assert mock_run.call_args[0][1] == enquiry_cli.LIVE_SITE_URL
+        assert mock_run.call_args.kwargs["run_params"] == {"target_mode": "live"}
 
 
 def test_cli_template_and_run_against_fixtures(tmp_path: Path) -> None:

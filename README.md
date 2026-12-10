@@ -27,7 +27,7 @@ It combines a **deterministic Playwright CI gate** (blocking, zero AI flakiness)
   └── 8 scenarios (baseline + 5 bugs + 2 selector drifts) ──► Detection, FP Rate, Healing, Tokens, Latency (+ Langfuse)
 
   Phase 4A (QA Dashboard)
-  └── Reads Phase 1–3 + Enquiry CSV artifacts ──► Static index.html + PDF export + optional `--serve` interactive CSV runner
+  └── Reads Phase 1–3 + Enquiry CSV artifacts ──► Serves Main QA Dashboard (8000) + Enquiry Lab (8010) by default (plus `--static-only` / `--pdf`)
 
   Standalone Enquiry CSV Runner (Outside CI)
   └── agentic-enquiry-test (4-column CSV: case_id, name, phone, expected_error) ──► results.json + results.csv
@@ -81,7 +81,7 @@ Runs via `agentic-qa --phase2b`:
 
 ### 6. QA Dashboard — Phase 4A (`src/agentic_qa/dashboard.py`, `src/agentic_qa/dashboard_server.py`)
 - **What it does:** Combines Phase 1 JUnit XML, Phase 2A, Phase 2B, Phase 3, and Enquiry CSV JSON artifacts into a standalone, responsive `index.html` + `dashboard_data.json` (using **IST** timestamps, recording `Target` per run, retaining up to 30 historical runs, ordering sections ascending by phase, and visually separating Phase 3 expected bug detections from unexpected script errors / baseline false positives) with zero external CDN dependencies and optional PDF export (`--pdf`).
-- **Interactive Local Server (`--serve`):** Starts a local HTTP server (`_QuietThreadingHTTPServer`) with an **Enquiry Form CSV Dataset Tests** runner panel for uploading/editing CSV datasets (stored under `artifacts/enquiry_tests/uploads/`), downloading starter templates or results CSVs, choosing `Local Fixtures` or `Live Site (read-only)`, and running tests live in the browser.
+- **Interactive Local Servers (default):** Running `agentic-dashboard` (or `agentic-pipeline`) automatically builds the latest dashboard artifacts and starts both the Main QA Dashboard (`http://127.0.0.1:8000/`) and the Standalone Enquiry Lab (`http://127.0.0.1:8010/`) in one process (`_QuietThreadingHTTPServer`). Pass `--static-only` (or `--pdf`) to export without starting servers, `--no-lab` for port `8000` only, or `--no-serve` on `agentic-pipeline` to exit after generating artifacts.
 - **CI Workflow ([`.github/workflows/dashboard.yml`](.github/workflows/dashboard.yml)):** Manual `workflow_dispatch` job that installs base dependencies (`pip install -e .`), builds and uploads `qa-dashboard-site` (and deploys to GitHub Pages when `deploy_pages: true` is set on a public repo or paid plan).
 
 ### 7. Standalone Enquiry CSV Runner & Synthetic Lab (`enquiry_tests.py`, `enquiry_creation.py`, `enquiry_synthetic.py`, `enquiry_dashboard.py`, `enquiry_cli.py`)
@@ -110,7 +110,7 @@ Runs via `agentic-qa --phase2b`:
 │   ├── nodes/                         # Explorer, Planner, Writer, Executor, Triager,
 │   │                                  # Reporter, A11y, Visual Reviewer, Personas, Healer
 │   ├── cli.py                         # `agentic-qa` CLI entrypoint
-│   ├── dashboard.py                   # `agentic-dashboard` static generator & `--serve`
+│   ├── dashboard.py                   # `agentic-dashboard` dual-dashboard launcher & static/PDF export
 │   ├── dashboard_server.py            # Local interactive HTTP server for CSV runner
 │   ├── enquiry_cli.py                 # `agentic-enquiry-test` standalone CSV CLI
 │   ├── enquiry_creation.py            # 4-column CSV template/serialization pipeline
@@ -157,55 +157,57 @@ cp .env.example .env
 # Edit .env and set GEMINI_API_KEY=... (and GEMINI_MODEL=gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite)
 ```
 
-### 2. Choose Target: Local Fixture vs Live Site
+### 2. Choose Target: Local Fixtures (default) vs Live Site (`--live`)
 
-Both `pytest` (Phase 1) and `agentic-qa` (Phases 2A/2B) let you choose between `--target fixtures` (local static mirror, default) and `--target live` (`https://sharda-engg.in`, strictly read-only with `window.open` stubbed). GitHub Actions workflows also expose a **Target (`fixtures` / `live`)** dropdown under **Run workflow**.
+All target-aware commands (`agentic-pipeline`, `pytest`, `agentic-qa`, and `agentic-enquiry-test run`) run against the local static mirror (`fixtures/`) by default, and switch to `https://sharda-engg.in` (strictly read-only with `window.open` stubbed) when you pass `--live`. Both `agentic-pipeline` and `agentic-dashboard` start **both** interactive dashboards (`http://127.0.0.1:8000/` and `http://127.0.0.1:8010/`) by default. GitHub Actions workflows also expose a **Target (`fixtures` / `live`)** dropdown under **Run workflow**.
 
 ```bash
-# Phase 1 against local fixtures/ (starts ephemeral server automatically):
-pytest -v
-# or explicitly:
-pytest tests -v --target fixtures
+# Full pipeline + launch both dashboards on 8000 & 8010 (default: local fixtures/):
+agentic-pipeline
+# Full pipeline against live site (read-only) + launch both dashboards:
+agentic-pipeline --live
+# Pipeline options: export PDF, fast no-LLM run, or exit without serving dashboards:
+agentic-pipeline --pdf
+agentic-pipeline --skip-agentic
+agentic-pipeline --no-serve
 
-# Phase 1 against live site (strictly read-only; window.open stubbed):
-pytest tests -v --target live
+# Launch both dashboards from existing artifacts (auto-detects artifacts/phase1/junit.xml):
+agentic-dashboard
+# Static HTML/PDF export only (no server), or Main Dashboard only without Enquiry Lab port:
+agentic-dashboard --static-only
+agentic-dashboard --pdf
+agentic-dashboard --no-lab
+
+# Standalone Enquiry Lab only (port 8010):
+agentic-enquiry-lab
+
+# Phase 1 deterministic Playwright suite (default: fixtures/, or --live):
+pytest -v
+pytest -v --live
 
 # Phase 2A Explorer only (no API key needed):
-agentic-qa --explore-only --target fixtures
-agentic-qa --explore-only --target live
+agentic-qa --explore-only
+agentic-qa --explore-only --live
 
-# Phase 2A full loop (choose fixtures or live):
-agentic-qa --target fixtures
-agentic-qa --target live
+# Phase 2A full advisory loop (default: fixtures/, or --live):
+agentic-qa
+agentic-qa --live
 
 # Phase 2B extensions (a11y + visual review + optional personas):
-agentic-qa --phase2b --with-personas --target fixtures
-agentic-qa --phase2b --with-personas --target live
+agentic-qa --phase2b --with-personas
+agentic-qa --phase2b --with-personas --live
 
-# Phase 3 bug-injection benchmark (full Gemini + Healer):
+# Phase 3 bug-injection benchmark (always uses isolated copies of fixtures/):
 agentic-benchmark --model rotate
 # Or fast deterministic + axe-core only (no LLM calls):
 agentic-benchmark --skip-agentic
-
-# Phase 4A dashboard (static export, PDF export, or interactive local server):
-agentic-dashboard --artifacts-dir artifacts --output-dir artifacts/dashboard
-agentic-dashboard --artifacts-dir artifacts --output-dir artifacts/dashboard --pdf
-agentic-dashboard --serve --port 8000 --phase1-junit artifacts/phase1/junit.xml
 
 # Standalone enquiry-form CSV tests & synthetic generator (outside CI):
 agentic-enquiry-test template --output artifacts/enquiry_tests/template.csv
 agentic-enquiry-generate --rows 25 --languages Hindi,Marathi,Tamil --prompt-only
 agentic-enquiry-generate --rows 25 --languages Hindi,Marathi,Tamil --output artifacts/enquiry_tests/synthetic.csv
-agentic-enquiry-test run --dataset artifacts/enquiry_tests/synthetic.csv --target fixtures
-agentic-enquiry-test run --dataset artifacts/enquiry_tests/template.csv --target live
-agentic-enquiry-lab --port 8010
-
-# Full pipeline in one go (Phases 1 -> 2A -> 2B -> 3 -> 4A dashboard):
-agentic-pipeline --target fixtures
-# With PDF report export, live read-only target, or fast no-LLM run:
-agentic-pipeline --pdf
-agentic-pipeline --target live
-agentic-pipeline --skip-agentic
+agentic-enquiry-test run --dataset artifacts/enquiry_tests/synthetic.csv
+agentic-enquiry-test run --dataset artifacts/enquiry_tests/template.csv --live
 
 # Unit & integration tests for Phases 2A–4A:
 pytest -v tests_agentic --noconftest -o addopts=""

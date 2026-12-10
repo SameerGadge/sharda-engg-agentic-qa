@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass, field
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,6 +26,14 @@ from agentic_qa.nodes.healer import heal_test_file
 from agentic_qa.observability import langfuse_configured, langfuse_trace_scope, summarize_usage
 from agentic_qa.server import serve_fixtures
 from agentic_qa.utils import collect_agentic_failures, parse_junit_xml_records
+
+
+def _resolve_repo_root() -> Path:
+    """Resolve repository root containing `tests/` regardless of current working directory."""
+    pkg_repo = Path(__file__).resolve().parents[3]
+    if (pkg_repo / "tests").is_dir():
+        return pkg_repo
+    return Path.cwd()
 
 
 @dataclass
@@ -62,13 +71,15 @@ class ScenarioResult:
 
 
 def _run_phase1_suite(
-    base_url: str, junit_path: Path, pw_out: Path
+    base_url: str, junit_path: Path, pw_out: Path, timeout: int = 180
 ) -> tuple[int, int, int, list[dict[str, str]]]:
+    junit_path.unlink(missing_ok=True)
+    tests_dir = _resolve_repo_root() / "tests"
     cmd = [
         sys.executable,
         "-m",
         "pytest",
-        "tests",
+        str(tests_dir) if tests_dir.is_dir() else "tests",
         "-q",
         "--base-url",
         base_url,
@@ -83,14 +94,29 @@ def _run_phase1_suite(
     ]
     env = build_sandboxed_env()
     env["QA_FAST_TIMEOUT_MS"] = "3000"
-    subprocess.run(
-        cmd,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
+    run_kwargs: dict[str, Any] = {
+        "env": env,
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "check": False,
+    }
+    if os.name == "posix":
+        run_kwargs["start_new_session"] = True
+    try:
+        subprocess.run(cmd, **run_kwargs)
+    except subprocess.TimeoutExpired:
+        return (
+            0,
+            0,
+            1,
+            [
+                {
+                    "test_name": "phase1_timeout",
+                    "message": f"Phase 1 pytest suite timed out after {timeout}s.",
+                }
+            ],
+        )
     total, passed, failed, errors, _skipped, failure_dicts = parse_junit_xml_records(junit_path)
     return total, passed, failed + errors, failure_dicts
 
@@ -299,9 +325,12 @@ def run_benchmark(
                     heal_old = heal_new = None
                     if scenario.category == "selector_drift" and scenario.heal_source_test and run_agentic:
                         drift_dir = tmp_root_path / scenario.id
-                        drift_test_copy = drift_dir / Path(scenario.heal_source_test).name
-                        shutil.copy2(Path(scenario.heal_source_test), drift_test_copy)
-                        src_conftest = Path(scenario.heal_source_test).parent / "conftest.py"
+                        src_test = Path(scenario.heal_source_test)
+                        if not src_test.is_file():
+                            src_test = _resolve_repo_root() / scenario.heal_source_test
+                        drift_test_copy = drift_dir / src_test.name
+                        shutil.copy2(src_test, drift_test_copy)
+                        src_conftest = src_test.parent / "conftest.py"
                         if src_conftest.is_file():
                             shutil.copy2(src_conftest, drift_dir / "conftest.py")
                         heal_res = heal_test_file(

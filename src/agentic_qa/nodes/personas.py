@@ -59,6 +59,10 @@ def _simulate_persona_journey(
                 "console",
                 lambda msg: record_first_party_console_error(msg, base_url, console_errors),
             )
+            page.on(
+                "pageerror",
+                lambda err: console_errors.append(f"Uncaught pageerror: {err}"),
+            )
 
             page.goto(base_url, wait_until="load")
 
@@ -126,9 +130,6 @@ def _render_personas_markdown(report: PersonasReport) -> str:
 
 def personas_node(state: QAState) -> QAState:
     """LangGraph optional Personas node: runs simulated customer journeys and scores UX."""
-    llm = build_gemini_llm(model_name=state.get("model_name"))
-    structured_llm = llm.with_structured_output(PersonaResult)
-
     headed = bool(state.get("headed", False))
     slow_mo = int(state.get("slow_mo") or 0)
     results: list[PersonaResult] = []
@@ -139,13 +140,22 @@ def personas_node(state: QAState) -> QAState:
             headed=headed,
             slow_mo=slow_mo,
         )
+        llm = build_gemini_llm(model_name=state.get("model_name"))
+        structured_llm = llm.with_structured_output(PersonaResult)
         prompt = (
             "Evaluate this simulated customer journey on Sharda Engineering Works' website.\n"
             "Return a structured PersonaResult grounded strictly in the observed data.\n\n"
             f"Observation JSON:\n```json\n{json.dumps(obs, indent=2)}\n```"
         )
-        res: PersonaResult = structured_llm.invoke(prompt)
+        res: PersonaResult | None = structured_llm.invoke(prompt)
+        if res is None:
+            raise RuntimeError(f"Personas model returned no structured PersonaResult for {cfg['persona_id']}.")
+        res.persona_id = obs["persona_id"]
+        res.persona_name = obs["persona_name"]
+        res.viewport = obs["viewport"]
         res.console_errors = obs["console_errors"]
+        if not obs["whatsapp_stub_captured"]:
+            res.goal_completed = False
         results.append(res)
 
     summary = (

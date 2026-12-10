@@ -165,3 +165,178 @@ def test_healer_rejects_empty_fallback_and_dirty_pr_tree(tmp_path: Path) -> None
         mock_run.return_value = SimpleNamespace(stdout=" M dirty.py\n")
         with pytest.raises(RuntimeError, match="uncommitted changes"):
             _create_draft_pr(Path("tests/test_a.py"), "diff", tmp_path / "body.md", "title")
+
+
+def test_healer_integrity_guards_scoped_replace_and_git_rollback(tmp_path: Path) -> None:
+    import pytest
+    from agentic_qa.models import ExecutionResult
+    from agentic_qa.nodes.healer import (
+        _create_draft_pr,
+        _replace_selector_in_strings,
+        _validate_healed_code_integrity,
+    )
+
+    # Scoped string replacement must not corrupt Python identifiers or comments
+    src = (
+        "def test_btn(page, base_url):\n"
+        "    # click button element\n"
+        "    submit_button = page.locator('button.nav-toggle')\n"
+        "    expect(submit_button).to_be_visible()\n"
+    )
+    replaced, count = _replace_selector_in_strings(src, "button", "a")
+    assert count == 1
+    assert "submit_button = page.locator('a.nav-toggle')" in replaced
+    assert "# click button element" in replaced
+
+    # Integrity checks reject deleted tests, weakened assertions, added skips, and unsafe imports
+    orig = (
+        "from playwright.sync_api import Page, expect\n\n"
+        "def test_quote(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        "    expect(page.locator('#old-form')).to_be_visible()\n"
+    )
+    assert any("removed" in m for m in _validate_healed_code_integrity(orig, "def test_other(): assert True\n"))
+    assert any(
+        "weakened assertions" in m
+        for m in _validate_healed_code_integrity(
+            orig,
+            "from playwright.sync_api import Page\ndef test_quote(page: Page, base_url: str) -> None:\n    assert True\n",
+        )
+    )
+    assert any(
+        "skip/xfail" in m
+        for m in _validate_healed_code_integrity(
+            orig,
+            "import pytest\nfrom playwright.sync_api import Page, expect\n"
+            "@pytest.mark.skip(reason='broken')\n"
+            "def test_quote(page: Page, base_url: str) -> None:\n"
+            "    expect(page.locator('#new')).to_be_visible()\n",
+        )
+    )
+    assert any(
+        "Unsafe change" in m
+        for m in _validate_healed_code_integrity(
+            orig,
+            "import os\nfrom playwright.sync_api import Page, expect\n"
+            "def test_quote(page: Page, base_url: str) -> None:\n"
+            "    os.system('echo hi')\n"
+            "    expect(page.locator('#new')).to_be_visible()\n",
+        )
+    )
+
+    # Early returns (missing file / already passing) still write heal_summary.json
+    missing_res = heal_test_file(
+        target_file=tmp_path / "does_not_exist.py",
+        base_url="http://127.0.0.1:8000",
+        output_dir=tmp_path / "out_missing",
+    )
+    assert missing_res.attempted is False
+    assert (tmp_path / "out_missing" / "healer" / "heal_summary.json").is_file()
+
+    passing_test = tmp_path / "test_passing.py"
+    passing_test.write_text(orig, encoding="utf-8")
+    fake_pass_exec = ExecutionResult(
+        exit_code=0,
+        total=1,
+        passed=1,
+        failed=0,
+        errors=0,
+        skipped=0,
+        duration_seconds=0.1,
+        test_file_path=str(passing_test),
+        junit_xml_path=str(tmp_path / "j.xml"),
+        stdout="1 passed",
+        stderr="",
+    )
+    with patch("agentic_qa.nodes.healer.run_sandboxed_pytest", return_value=fake_pass_exec):
+        pass_res = heal_test_file(
+            target_file=passing_test,
+            base_url="http://127.0.0.1:8000",
+            output_dir=tmp_path / "out_pass",
+        )
+    assert pass_res.verified_passing is True
+    assert (tmp_path / "out_pass" / "healer" / "heal_summary.json").is_file()
+
+    # _create_draft_pr rejects out-of-repo absolute paths and resets dirty tree on commit failure
+    with pytest.raises(RuntimeError, match="outside repository root"):
+        _create_draft_pr(Path("/tmp/outside.py"), "diff", tmp_path / "body.md", "title")
+
+    git_calls: list[list[str]] = []
+
+    def fake_git(cmd, **_kw):
+        git_calls.append(list(cmd))
+        if cmd[:2] == ["git", "status"]:
+            return SimpleNamespace(stdout="")
+        if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
+            return SimpleNamespace(stdout="main\n")
+        if cmd[:2] == ["git", "commit"]:
+            raise subprocess.CalledProcessError(1, cmd, stderr="commit hook failed")
+        return SimpleNamespace(stdout="")
+
+    import subprocess
+
+    with patch("agentic_qa.nodes.healer.subprocess.run", side_effect=fake_git):
+        with pytest.raises(subprocess.CalledProcessError):
+            _create_draft_pr(Path("tests/test_a.py"), "diff", tmp_path / "body.md", "line1\nline2")
+
+    assert ["git", "reset", "--hard", "HEAD"] in git_calls
+    assert ["git", "checkout", "main"] in git_calls
+    assert any(c[:3] == ["git", "branch", "-D"] for c in git_calls)
+    commit_cmd = next(c for c in git_calls if c[:2] == ["git", "commit"])
+    assert "\n" not in commit_cmd[3]
+
+
+def test_personas_ground_truth_pinning_and_visual_reviewer_drifted_nav(tmp_path: Path) -> None:
+    from agentic_qa.models import PersonaResult
+    from agentic_qa.nodes.personas import personas_node
+
+    # Personas node enforces observed whatsapp_stub_captured=False and identity fields
+    fake_obs = {
+        "persona_id": "walkin_customer",
+        "persona_name": "Walk-in Customer",
+        "viewport": "375x812",
+        "section_visible": True,
+        "section_excerpt": "",
+        "contact_excerpt": "",
+        "footer_excerpt": "",
+        "whatsapp_stub_captured": False,
+        "console_errors": ["Uncaught pageerror: boom"],
+    }
+    hallucinated = PersonaResult(
+        persona_id="wrong_id",
+        persona_name="Wrong",
+        viewport="999x999",
+        goal_completed=True,
+        clarity_score=5,
+    )
+    llm_build_calls: list[object] = []
+
+    def fake_build_llm(**kw):
+        llm_build_calls.append(kw)
+        return SimpleNamespace(
+            with_structured_output=lambda _cls: SimpleNamespace(invoke=lambda _p: hallucinated.model_copy())
+        )
+
+    with (
+        patch("agentic_qa.nodes.personas._simulate_persona_journey", return_value=fake_obs),
+        patch("agentic_qa.nodes.personas.build_gemini_llm", side_effect=fake_build_llm),
+    ):
+        out = personas_node({"base_url": "http://127.0.0.1:8000", "output_dir": str(tmp_path / "per")})
+
+    assert len(llm_build_calls) == 2
+    first_res = out["personas_report"]["results"][0]
+    assert first_res["persona_id"] == "walkin_customer"
+    assert first_res["viewport"] == "375x812"
+    assert first_res["goal_completed"] is False
+    assert first_res["console_errors"] == ["Uncaught pageerror: boom"]
+
+    # Visual reviewer tolerates missing/drifted button.nav-toggle without crashing Phase 2B
+    no_toggle_html = tmp_path / "drifted.html"
+    no_toggle_html.write_text("<!doctype html><html><body><h1>Drifted nav</h1></body></html>", encoding="utf-8")
+    captured = capture_review_screenshots(no_toggle_html.resolve().as_uri(), tmp_path / "vis_shots")
+    assert [label for label, _ in captured] == [
+        "desktop_1280",
+        "mobile_375_closed",
+        "mobile_375_menu_open",
+    ]
+    assert all(p.is_file() for _, p in captured)

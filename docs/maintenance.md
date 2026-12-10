@@ -13,9 +13,9 @@ This document describes every file, fixture, selector contract, and CI configura
   - `pythonpath = ["."]`: allows `from tests.conftest import ...` regardless of whether `pytest` is invoked directly or via `python -m pytest`.
   - `addopts = "--tracing retain-on-failure --screenshot only-on-failure --output test-results"`: captures failure traces and screenshots without bloating passing runs.
 - **Target Selection (`tests/conftest.py`):**
-  - `pytest` / `pytest tests --target fixtures` (default) automatically serves `fixtures/` over `127.0.0.1`.
-  - `pytest tests --target live` runs read-only against `https://sharda-engg.in`.
-  - `pytest --base-url <url>` overrides `--target` for custom/benchmark servers.
+  - `pytest` (default; backward-compatible `--target fixtures`) automatically serves `fixtures/` over `127.0.0.1` (override the local mirror directory with `--fixtures-dir <path>`).
+  - `pytest --live` (or `--target live`) runs read-only against `https://sharda-engg.in`.
+  - `pytest --base-url <url>` overrides `--live`/`--target` for custom/benchmark servers.
 
 ### [`.gitignore`](../.gitignore)
 Excludes Python virtual environments (`.venv/`, `venv/`), bytecode/build artifacts (`__pycache__/`, `*.egg-info/`, `.pytest_cache/`), Playwright failure artifacts (`test-results/`, `playwright-report/`, `blob-report/`), environment files (`.env`, `.env.*` except `.env.example`), and macOS `.DS_Store` files.
@@ -103,13 +103,10 @@ Validates contact links, media assets, and overall first-party runtime health.
   - `schedule`: `0 2 * * *` (daily at 02:00 UTC)
   - `workflow_dispatch` (manual run from GitHub Actions UI)
 - **Permissions:** `contents: read` (least privilege).
-- **Steps:**
-  1. Checkout via `actions/checkout@v4`
-  2. Set up Python `3.12` via `actions/setup-python@v5`
-  3. Install package dependencies (`pip install -e .`)
-  4. Install Chromium and OS dependencies (`playwright install --with-deps chromium`)
-  5. Run `pytest -v --base-url https://sharda-engg.in`
-  6. On `failure()`, upload `test-results/` as `playwright-failure-artifacts` (`retention-days: 14`).
+- **Jobs & Steps:**
+  - `lint`: installs `ruff` and runs `ruff check src tests tests_agentic`.
+  - `playwright-ci`: installs base package dependencies (`pip install -e .`), installs Chromium (`playwright install --with-deps chromium`), runs `pytest tests -v --target "${INPUT_TARGET:-live}"`, and uploads `test-results/` on failure (`retention-days: 14`).
+  - `agentic-tests`: installs `pip install -e ".[agentic]"` + Chromium and runs `pytest -v tests_agentic --noconftest -o addopts=""`.
 
 ---
 
@@ -128,7 +125,7 @@ Validates contact links, media assets, and overall first-party runtime health.
 
 ## 6. Phase 2A & 2B Advisory Pipeline ([`src/agentic_qa/`](../src/agentic_qa/))
 
-- **CLI ([`cli.py`](../src/agentic_qa/cli.py)):** `agentic-qa` supports `--target fixtures` (default, serves `fixtures/` locally on `127.0.0.1`) or `--target live` (`https://sharda-engg.in`, strictly read-only with `window.open` stubbed), and rejects arbitrary non-local `--base-url` targets unless `--allow-live-readonly` is passed.
+- **CLI ([`cli.py`](../src/agentic_qa/cli.py)):** `agentic-qa` runs against local `fixtures/` on `127.0.0.1` by default, switches to `https://sharda-engg.in` (strictly read-only with `window.open` stubbed) with `--live` (or backward-compatible `--target live`), and rejects arbitrary non-local `--base-url` targets unless `--allow-live-readonly` is passed.
 - **Phase 2A ([`graph.py`](../src/agentic_qa/graph.py)):** `explorer -> planner -> writer -> executor -> triager -> reporter` writes outputs to `artifacts/phase2a/`.
   - `writer.py` normalizes Playwright `expect(...)` methods via Python `tokenize` (leaving JS inside string literals untouched) and hands post-repair syntax errors to `executor.py` / `triager.py` instead of crashing.
   - `executor.py` executes generated tests in a credential-scrubbed subprocess (`build_sandboxed_env` strips `GITHUB_TOKEN`, `GH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `*_TOKEN`).
@@ -152,9 +149,9 @@ Validates contact links, media assets, and overall first-party runtime health.
 
 ## 8. Phase 4A QA Dashboard ([`src/agentic_qa/dashboard.py`](../src/agentic_qa/dashboard.py), [`src/agentic_qa/dashboard_server.py`](../src/agentic_qa/dashboard_server.py))
 
-- Aggregates `artifacts/phase2a/`, `artifacts/phase2b/`, `artifacts/phase3/benchmark_results.json`, `artifacts/enquiry_tests/results.json`, and optional `--phase1-junit` XML into `dashboard_data.json` (using **IST** timestamps, recording `Target` per run, retaining up to 30 historical entries) and a zero-dependency `index.html` ordered ascending by phase (`Phase 2A -> Phase 2B -> Phase 3 -> Enquiry CSV -> Recent Run History`), visually separating expected bug detections from unexpected script errors and baseline false positives. Neither static generation nor `--serve` imports `[agentic]` packages (`pydantic`, `langgraph`, etc.).
-- `agentic-dashboard --serve` launches a local interactive HTTP server (`dashboard_server.py`) enforcing same-origin `application/json` POST checks, saving uploaded CSVs to `artifacts/enquiry_tests/uploads/`, and enabling CSV upload, inline editing, starter template download, and live execution against `Local Fixtures` or `Live Site (read-only)`.
-- [`.github/workflows/dashboard.yml`](../.github/workflows/dashboard.yml) installs base `.` dependencies, builds the dashboard manually via `workflow_dispatch`, uploads `qa-dashboard-site`, and deploys to GitHub Pages when `deploy_pages: true` is selected (requires public repo or paid GitHub plan).
+- Aggregates `artifacts/phase2a/`, `artifacts/phase2b/`, `artifacts/phase3/benchmark_results.json`, `artifacts/enquiry_tests/results.json`, and Phase 1 JUnit XML (auto-detecting `artifacts/phase1/junit.xml` when `--phase1-junit` is omitted) into `dashboard_data.json` (using **IST** timestamps, recording `Target` per run, retaining up to 30 historical entries) and a zero-dependency `index.html` ordered ascending by phase (`Phase 2A -> Phase 2B -> Phase 3 -> Enquiry CSV -> Recent Run History`), visually separating expected bug detections from unexpected script errors and baseline false positives. Neither static generation nor serving imports `[agentic]` packages (`pydantic`, `langgraph`, etc.).
+- `agentic-dashboard` (and `agentic-pipeline`, unless `--no-serve` is passed) launches both local interactive HTTP servers (`serve_dashboards()` in `dashboard_server.py`: Main QA Dashboard on `127.0.0.1:8000` and Standalone Enquiry Lab on `127.0.0.1:8010`) by default, sharing execution/render locks, enforcing same-origin `application/json` POST checks, saving uploaded CSVs to `artifacts/enquiry_tests/uploads/`, and enabling CSV upload, inline editing, starter template download, and live execution against `Local Fixtures` or `Live Site (read-only)`. Pass `--static-only` (or `--pdf` without `--serve`) to export without starting servers, or `--no-lab` to serve only the Main QA Dashboard.
+- [`.github/workflows/dashboard.yml`](../.github/workflows/dashboard.yml) installs base `.` dependencies, builds the static dashboard manually via `workflow_dispatch` (`agentic-dashboard --static-only`), uploads `qa-dashboard-site`, and deploys to GitHub Pages when `deploy_pages: true` is selected (requires public repo or paid GitHub plan).
 
 ---
 
@@ -163,7 +160,7 @@ Validates contact links, media assets, and overall first-party runtime health.
 - Keeps **CSV ingestion & execution** (`enquiry_tests.py`) separate from **CSV creation** (`enquiry_creation.py`), **LLM synthetic generation** (`enquiry_synthetic.py`), and the **Enquiry Lab UI** (`enquiry_dashboard.py`), independent from the Phase 1 CI gate. Base CSV/dashboard imports remain usable without `pydantic` or `google-genai`.
 - `enquiry_synthetic.py` (`agentic-enquiry-generate` / `agentic-enquiry-test generate`) accepts user-defined `--rows`, `--languages`, and `--edge-cases`, builds the prompt first (`--prompt-only` to inspect before creation), and invokes Gemini structured output (`store=False`).
 - `enquiry_dashboard.py` (`agentic-enquiry-lab`, also linked at `enquiry_lab.html` / `/enquiry-lab` from the main dashboard) combines Synthetic Prompt Preview, Synthetic CSV Generation, CSV Form Testing, and Recent Runs History (`history.json`, storing both parameters and results).
-- Expects the 4-column CSV schema `case_id,name,phone,expected_error` (UTF-8 BOM-safe), allows arbitrary `expected_error` strings so site error copy updates fail cleanly in browser assertions, verifies field-specific `aria-invalid` on known validation errors, and writes `results.json`, `results.csv`, and `history.json` to `artifacts/enquiry_tests/`.
+- Expects the 4-column CSV schema `case_id,name,phone,expected_error` (UTF-8 BOM-safe), allows arbitrary `expected_error` strings so site error copy updates fail cleanly in browser assertions, verifies field-specific `aria-invalid` on known validation errors, logs/surfaces any synthetic label mismatches against the `script.js` validation mirror, and writes `results.json`, `results.csv` (LF line endings), and `history.json` to `artifacts/enquiry_tests/`. Note: synthetic and result CSVs intentionally preserve raw security/edge-case test payloads (such as `=CMD|...`) verbatim—treat exported CSVs as plain text data and do not execute spreadsheet formulas when inspecting them in Excel.
 
 ---
 

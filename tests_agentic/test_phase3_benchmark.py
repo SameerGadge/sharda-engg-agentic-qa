@@ -112,3 +112,25 @@ def test_benchmark_filtered_scenario_computes_clean_baseline_a11y_and_disables_t
     assert scen["a11y_detected"] is True
     assert "--tracing" in seen_cmds[0] and "off" in seen_cmds[0]
     assert "--screenshot" in seen_cmds[0] and "off" in seen_cmds[0]
+
+
+def test_benchmark_phase1_clears_stale_junit_and_handles_timeout(tmp_path: Path) -> None:
+    import subprocess
+    from unittest.mock import patch
+    from agentic_qa.benchmark.runner import _run_phase1_suite
+
+    stale_junit = tmp_path / "phase1_junit.xml"
+    stale_junit.write_text(
+        '<testsuite tests="1" failures="0" errors="0" skipped="0"></testsuite>',
+        encoding="utf-8",
+    )
+    with patch(
+        "agentic_qa.benchmark.runner.subprocess.run",
+        side_effect=subprocess.TimeoutExpired(cmd=["pytest"], timeout=1),
+    ):
+        total, passed, failed, failures = _run_phase1_suite(
+            "http://127.0.0.1:8000", stale_junit, tmp_path / "pw", timeout=1
+        )
+    assert not stale_junit.exists()
+    assert (total, passed, failed) == (0, 0, 1)
+    assert failures[0]["test_name"] == "phase1_timeout"

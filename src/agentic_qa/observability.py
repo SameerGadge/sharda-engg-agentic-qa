@@ -9,10 +9,25 @@ from dotenv import load_dotenv
 from langchain_core.callbacks import UsageMetadataCallbackHandler
 
 
-# Reference pay-as-you-go Flash-Lite equivalent pricing ($/1M tokens) for reporting;
+# Reference pay-as-you-go pricing ($/1M tokens) for reporting;
 # actual spend on Google AI Studio free tier is $0.00.
 INPUT_USD_PER_1M = 0.10
 OUTPUT_USD_PER_1M = 0.40
+MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    "gemini-3.5-flash-lite": (0.10, 0.40),
+    "gemini-3.5-flash": (0.30, 2.50),
+    "gemini-3.6-flash": (0.30, 2.50),
+}
+
+
+def _model_rates_usd_per_1m(model_name: str) -> tuple[float, float]:
+    normalized = model_name.strip().lower()
+    if normalized in MODEL_PRICING_USD_PER_1M:
+        return MODEL_PRICING_USD_PER_1M[normalized]
+    for prefix, rates in MODEL_PRICING_USD_PER_1M.items():
+        if normalized.startswith(prefix):
+            return rates
+    return INPUT_USD_PER_1M, OUTPUT_USD_PER_1M
 
 
 @dataclass
@@ -28,6 +43,7 @@ class TokenSummary:
 def summarize_usage(handler: UsageMetadataCallbackHandler) -> TokenSummary:
     """Aggregate token counts and estimated equivalent cost from a UsageMetadataCallbackHandler."""
     in_tok = out_tok = tot_tok = 0
+    est_usd_total = 0.0
     by_model: dict[str, dict[str, int]] = {}
     for model_name, counts in handler.usage_metadata.items():
         mi = int(counts.get("input_tokens", 0))
@@ -36,15 +52,14 @@ def summarize_usage(handler: UsageMetadataCallbackHandler) -> TokenSummary:
         in_tok += mi
         out_tok += mo
         tot_tok += mt
+        in_rate, out_rate = _model_rates_usd_per_1m(model_name)
+        est_usd_total += (mi / 1_000_000) * in_rate + (mo / 1_000_000) * out_rate
         by_model[model_name] = {
             "input_tokens": mi,
             "output_tokens": mo,
             "total_tokens": mt,
         }
-    est_usd = round(
-        (in_tok / 1_000_000) * INPUT_USD_PER_1M + (out_tok / 1_000_000) * OUTPUT_USD_PER_1M,
-        6,
-    )
+    est_usd = round(est_usd_total, 6)
     return TokenSummary(
         input_tokens=in_tok,
         output_tokens=out_tok,

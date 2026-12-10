@@ -6,21 +6,17 @@ import json
 from pathlib import Path
 import sys
 import time
-from urllib.parse import urlparse
 
 from agentic_qa.graph import build_phase2a_graph
 from agentic_qa.llm import ROTATION_MODELS
 from agentic_qa.nodes.explorer import explorer_node
 from agentic_qa.phase2b_graph import build_phase2b_graph
 from agentic_qa.server import serve_fixtures
-
-
-LIVE_SITE_URL = "https://sharda-engg.in"
+from agentic_qa.utils import LIVE_SITE_URL, is_local_http_url
 
 
 def _is_local_url(url: str) -> bool:
-    host = (urlparse(url).hostname or "").lower()
-    return host in {"127.0.0.1", "localhost", "::1"}
+    return is_local_http_url(url)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -29,15 +25,20 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Phase 2A/2B LangGraph QA pipeline (advisory) for local fixtures or live site.",
     )
     parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Target the live site (https://sharda-engg.in, read-only) instead of local fixtures/.",
+    )
+    parser.add_argument(
         "--target",
         choices=["fixtures", "live"],
-        default="fixtures",
-        help="Target to test: 'fixtures' (local mirror, default) or 'live' (https://sharda-engg.in, read-only).",
+        default=None,
+        help="Target to test: 'fixtures' (default) or 'live' (shorthand: --live).",
     )
     parser.add_argument(
         "--fixtures",
         default="fixtures",
-        help="Path to local static site mirror (used when --target fixtures and --base-url is omitted).",
+        help="Path to local static site mirror (used by default when --live and --base-url are omitted).",
     )
     parser.add_argument(
         "--base-url",
@@ -231,10 +232,19 @@ def _stream_graph(app, initial_state: dict, verbose: bool = True) -> dict:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
+    if args.live and args.target == "fixtures":
+        print("Cannot combine --live with --target fixtures.", file=sys.stderr)
+        return 2
+    if args.base_url and (args.live or args.target):
+        print("Pass either --live/--target or --base-url, not both.", file=sys.stderr)
+        return 2
+
+    target_mode = "live" if args.live else (args.target or "fixtures")
+
     if args.base_url and not _is_local_url(args.base_url) and not args.allow_live_readonly:
         print(
             "Refusing non-local --base-url without --allow-live-readonly "
-            "(use --target live for read-only live checks or pass --allow-live-readonly).",
+            "(use --live for read-only live checks or pass --allow-live-readonly).",
             file=sys.stderr,
         )
         return 2
@@ -244,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.base_url:
         url_ctx = nullcontext(args.base_url.rstrip("/"))
-    elif args.target == "live":
+    elif target_mode == "live":
         url_ctx = nullcontext(LIVE_SITE_URL)
     else:
         url_ctx = serve_fixtures(args.fixtures)

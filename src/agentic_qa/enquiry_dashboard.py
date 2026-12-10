@@ -3,10 +3,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import html
-import json
-import os
 from pathlib import Path
-import tempfile
 from typing import Any
 
 from agentic_qa.enquiry_synthetic import (
@@ -18,41 +15,25 @@ from agentic_qa.enquiry_synthetic import (
     MAX_ROW_COUNT,
     SYNTHETIC_ROTATION_MODELS,
 )
-from agentic_qa.enquiry_tests import IST, load_enquiry_history
+from agentic_qa.enquiry_tests import load_enquiry_history
+from agentic_qa.utils import (
+    IST,
+    atomic_write_text,
+    format_target_label,
+    read_json_if_exists,
+)
 
 
 def _format_target_label(raw: Any) -> str:
-    text = str(raw or "").strip()
-    if not text:
-        return "n/a"
-    if text.startswith("http://127.0.0.1") or text.startswith("http://localhost"):
-        return f"local fixtures ({text})"
-    return text
+    return format_target_label(raw)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(text)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(path, text)
 
 
 def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    return read_json_if_exists(path)
 
 
 def build_enquiry_lab_data(artifacts_dir: Path) -> dict[str, Any]:
@@ -120,12 +101,18 @@ def _format_results_html(kind: str, status: str, res: dict[str, Any]) -> str:
         tone = "ok" if status == "generated" else "bad"
         badge = _badge("GENERATED" if status == "generated" else status.upper(), tone)
         rows = res.get("generated_rows", 0)
-        tokens = res.get("total_tokens", 0)
+        tokens = int(res.get("total_tokens", 0) or 0)
         dur = res.get("duration_seconds", 0)
+        mismatches = int(res.get("label_mismatches_count", 0) or 0)
+        mismatch_badge = (
+            " " + _badge(f"{mismatches} label mismatch{'es' if mismatches != 1 else ''}", "warn")
+            if mismatches > 0
+            else ""
+        )
         return (
-            f"{badge} "
+            f"{badge}{mismatch_badge} "
             f"<span class='small'><strong>{html.escape(str(rows))}</strong> rows · "
-            f"{int(tokens):,} tokens · {html.escape(str(dur))}s</span>"
+            f"{tokens:,} tokens · {html.escape(str(dur))}s</span>"
         )
 
     passed = int(res.get("passed", 0) or 0)
@@ -579,7 +566,7 @@ def render_enquiry_lab_html(
     </header>
 
     <div id="lab-static-banner" class="banner-note">
-      Static view: launch interactive mode via <code>agentic-enquiry-lab</code> or <code>agentic-dashboard --serve</code> to preview prompts, generate synthetic CSVs, and execute Playwright checks.
+      Static view: launch interactive mode via <code>agentic-dashboard</code> or <code>agentic-enquiry-lab</code> to preview prompts, generate synthetic CSVs, and execute Playwright checks.
     </div>
 
     <div class="lab-grid">
@@ -606,7 +593,7 @@ def render_enquiry_lab_html(
           </div>
           <div class="field">
             <label for="syn-temperature">Temperature</label>
-            <input type="number" id="syn-temperature" class="input" min="0" max="1.5" step="0.1" value="{default_temp}">
+            <input type="number" id="syn-temperature" class="input" min="0" max="2.0" step="0.1" value="{default_temp}">
           </div>
         </div>
 
@@ -775,7 +762,20 @@ def render_enquiry_lab_html(
           .replace(/&/g, '&amp;')
           .replace(/</g, '&lt;')
           .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;');
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }}
+      function parseJsonResponse(r) {{
+        return r.text().then(function (txt) {{
+          var data = null;
+          try {{ data = txt ? JSON.parse(txt) : null; }} catch (e) {{}}
+          if (!r.ok) {{
+            var msg = (data && data.error) ? data.error : ('HTTP ' + r.status + (txt ? ': ' + txt.slice(0, 200) : ''));
+            throw new Error(msg);
+          }}
+          if (data === null) throw new Error('Invalid JSON response from server.');
+          return data;
+        }});
       }}
 
       var activeResFilter = 'all';
@@ -950,7 +950,11 @@ def render_enquiry_lab_html(
         if (kind === 'generate') {{
           var tone = status === 'generated' ? 'ok' : 'bad';
           var label = status === 'generated' ? 'GENERATED' : String(status || 'ERROR').toUpperCase();
-          return '<span class="badge badge-' + tone + '">' + escHtml(label) + '</span> ' +
+          var mismatches = Number(r.label_mismatches_count || 0);
+          var mismatchBadge = mismatches > 0
+            ? ' <span class="badge badge-warn">' + mismatches + ' label mismatch' + (mismatches === 1 ? '' : 'es') + '</span>'
+            : '';
+          return '<span class="badge badge-' + tone + '">' + escHtml(label) + '</span>' + mismatchBadge + ' ' +
             '<span class="small"><strong>' + escHtml(r.generated_rows || 0) + '</strong> rows · ' +
             Number(r.total_tokens || 0).toLocaleString() + ' tokens · ' + escHtml(r.duration_seconds || 0) + 's</span>';
         }}
@@ -1061,7 +1065,10 @@ def render_enquiry_lab_html(
       }}
       if (loadTemplateBtn) {{
         loadTemplateBtn.addEventListener('click', function () {{
-          fetch('/api/enquiry/template').then(function (r) {{ return r.text(); }}).then(function (txt) {{
+          fetch('/api/enquiry/template').then(function (r) {{
+            if (!r.ok) throw new Error('Failed to load template (HTTP ' + r.status + ')');
+            return r.text();
+          }}).then(function (txt) {{
             currentDatasetName = 'enquiry_template.csv';
             lastGenerationParams = null;
             if (editor) editor.value = txt;
@@ -1094,7 +1101,7 @@ def render_enquiry_lab_html(
             method: 'POST',
             headers: {{ 'Content-Type': 'application/json' }},
             body: JSON.stringify(payload)
-          }}).then(function (r) {{ return r.json(); }}).then(function (data) {{
+          }}).then(parseJsonResponse).then(function (data) {{
             if (!data.ok) throw new Error(data.error || 'Prompt generation failed');
             if (promptPre) promptPre.textContent = data.prompt || '';
             if (promptDetails) promptDetails.open = true;
@@ -1114,7 +1121,7 @@ def render_enquiry_lab_html(
             method: 'POST',
             headers: {{ 'Content-Type': 'application/json' }},
             body: JSON.stringify(payload)
-          }}).then(function (r) {{ return r.json(); }}).then(function (data) {{
+          }}).then(parseJsonResponse).then(function (data) {{
             if (!data.ok) throw new Error(data.error || 'Generation failed');
             var res = data.payload || {{}};
             if (promptPre && res.prompt) promptPre.textContent = res.prompt;
@@ -1128,7 +1135,11 @@ def render_enquiry_lab_html(
             updateDownloadVisibility();
             if (Array.isArray(data.history)) renderHistoryTable(data.history);
             if (synStatus) {{
-              synStatus.textContent = 'Generated ' + res.row_count_generated + ' rows (' + (res.duration_seconds || 0) + 's). Ready to test.';
+              var mismatchCount = Number(res.label_mismatches_count || 0);
+              var mismatchNote = mismatchCount > 0
+                ? ' · ' + mismatchCount + ' label mismatch' + (mismatchCount === 1 ? '' : 'es') + ' corrected'
+                : '';
+              synStatus.textContent = 'Generated ' + res.row_count_generated + ' rows (' + (res.duration_seconds || 0) + 's' + mismatchNote + '). Ready to test.';
             }}
           }}).catch(function (err) {{
             if (synStatus) synStatus.textContent = 'Error: ' + err.message;
@@ -1153,7 +1164,7 @@ def render_enquiry_lab_html(
               target: target,
               generation_params: lastGenerationParams
             }})
-          }}).then(function (r) {{ return r.json(); }}).then(function (data) {{
+          }}).then(parseJsonResponse).then(function (data) {{
             if (!data.ok) throw new Error(data.error || 'Run failed');
             renderResultsTable(data.payload);
             if (Array.isArray(data.history)) renderHistoryTable(data.history);
@@ -1174,7 +1185,7 @@ def render_enquiry_lab_html(
           var ds = btn.getAttribute('data-dataset') || '';
           if (!ds) return;
           fetch('/api/enquiry/dataset?name=' + encodeURIComponent(ds))
-            .then(function (r) {{ return r.json(); }})
+            .then(parseJsonResponse)
             .then(function (data) {{
               if (!data.ok) throw new Error(data.error || 'Could not load dataset');
               if (editor) editor.value = data.csv_text || '';

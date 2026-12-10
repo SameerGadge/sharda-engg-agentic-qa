@@ -56,6 +56,19 @@ def explore_site(
                 lambda msg: record_first_party_console_error(msg, base_url, console_errors),
             )
             page.on(
+                "pageerror",
+                lambda err: console_errors.append(f"Uncaught pageerror: {err}"),
+            )
+            page.on(
+                "requestfailed",
+                lambda req: (
+                    http_errors.append(f"FAILED {req.method} {req.url}: {req.failure or 'unknown'}")
+                    if is_first_party_url(req.url, base_url)
+                    and "ERR_ABORTED" not in str(req.failure or "")
+                    else None
+                ),
+            )
+            page.on(
                 "response",
                 lambda resp: (
                     http_errors.append(f"{resp.status} {resp.url}")

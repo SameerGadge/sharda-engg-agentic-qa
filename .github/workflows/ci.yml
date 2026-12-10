@@ -21,6 +21,28 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    name: Ruff Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff
+
+      - name: Run ruff check
+        run: ruff check src tests tests_agentic
+
   playwright-ci:
     name: Playwright Smoke & Functional Gate
     runs-on: ubuntu-latest
@@ -44,7 +66,9 @@ jobs:
         run: playwright install --with-deps chromium
 
       - name: Run deterministic Playwright suite
-        run: pytest tests -v --target "${{ inputs.target || 'live' }}"
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+        run: pytest tests -v --target "${INPUT_TARGET:-live}"
 
       - name: Upload Playwright traces and screenshots on failure
         if: failure()
@@ -54,3 +78,28 @@ jobs:
           path: test-results/
           if-no-files-found: ignore
           retention-days: 14
+
+  agentic-tests:
+    name: Agentic Unit & Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package with agentic dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[agentic]"
+
+      - name: Install Playwright Chromium browser
+        run: playwright install --with-deps chromium
+
+      - name: Run agentic unit & integration suite
+        run: pytest -v tests_agentic --noconftest -o addopts=""

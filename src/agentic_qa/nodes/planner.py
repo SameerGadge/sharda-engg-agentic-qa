@@ -28,15 +28,15 @@ Rules:
 
 def _render_plan_markdown(plan: TestPlan) -> str:
     lines = [
-        f"# Phase 2A Advisory Test Plan",
-        f"",
+        "# Phase 2A Advisory Test Plan",
+        "",
         f"**Target:** `{plan.target_url}`",
-        f"",
-        f"## Summary",
+        "",
+        "## Summary",
         f"{plan.summary}",
-        f"",
+        "",
         f"## Planned Test Cases ({len(plan.cases)})",
-        f"",
+        "",
     ]
     for case in plan.cases:
         lines.extend(
@@ -44,7 +44,7 @@ def _render_plan_markdown(plan: TestPlan) -> str:
                 f"### [{case.priority.upper()}] `{case.id}` — {case.title}",
                 f"- **Category:** `{case.category}`",
                 f"- **Selectors:** {', '.join(f'`{s}`' for s in case.selectors) or 'none'}",
-                f"- **Steps:**",
+                "- **Steps:**",
                 *[f"  1. {step}" for step in case.steps],
                 f"- **Expected:** {case.expected_outcome}",
                 "",
@@ -64,7 +64,9 @@ def planner_node(state: QAState) -> QAState:
         f"{PHASE1_COVERAGE_SUMMARY}\n\n"
         f"PageInventory:\n```json\n{inventory_json}\n```"
     )
-    plan: TestPlan = structured_llm.invoke(prompt)
+    plan: TestPlan | None = structured_llm.invoke(prompt)
+    if plan is None:
+        raise RuntimeError("Planner model returned no structured TestPlan.")
     plan_dict = plan.model_dump()
 
     out_dir = Path(state["output_dir"])

@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import ast
 import difflib
+import io
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import time
+import tokenize
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -16,6 +19,7 @@ from playwright.sync_api import sync_playwright
 from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import HealProposal, HealResult, QAState
 from agentic_qa.nodes.executor import run_sandboxed_pytest
+from agentic_qa.utils import find_unsafe_python_issues
 
 
 HEALER_SYSTEM_PROMPT = """You are a senior QA Healer fixing selector drift in a failing pytest-playwright test file.
@@ -25,6 +29,9 @@ Rules:
 2. Identify the exact drifted/broken selector literal (`old_selector`) as written in the failing test file, and the matching live selector (`new_selector`).
 3. Preserve the original test's intent and assertions—ONLY fix the drifted selector(s) (never weaken or delete assertions).
 4. Leave `updated_code` empty if replacing `old_selector` with `new_selector` fixes the file cleanly; otherwise provide valid Python Playwright code using snake_case `expect(...)` methods."""
+
+
+_SKIP_DECORATOR_NAMES = frozenset({"skip", "skipif", "xfail"})
 
 
 def _fetch_live_html_snapshot(
@@ -52,7 +59,204 @@ def _repo_relative_path(target_file: Path) -> Path:
         return target_file
 
 
+def _write_heal_summary(healer_dir: Path, result: HealResult) -> HealResult:
+    (healer_dir / "heal_summary.json").write_text(
+        json.dumps(result.model_dump(), indent=2), encoding="utf-8"
+    )
+    return result
+
+
+def _replace_selector_in_strings(code: str, old_selector: str, new_selector: str) -> tuple[str, int]:
+    """Replace *old_selector* with *new_selector* strictly inside Python string tokens."""
+    if not old_selector or not new_selector:
+        return code, 0
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
+    except tokenize.TokenError:
+        return code, 0
+
+    fstring_middle_type = getattr(tokenize, "FSTRING_MIDDLE", None)
+    fstring_start_type = getattr(tokenize, "FSTRING_START", None)
+    fstring_end_type = getattr(tokenize, "FSTRING_END", None)
+
+    edits: list[tuple[tokenize.TokenInfo, str]] = []
+    fstring_quote_stack: list[str] = []
+
+    for tok in tokens:
+        if fstring_start_type is not None and tok.type == fstring_start_type:
+            quote = tok.string.lstrip("fFrRbBuU")
+            fstring_quote_stack.append(quote)
+            continue
+        if fstring_end_type is not None and tok.type == fstring_end_type:
+            if fstring_quote_stack:
+                fstring_quote_stack.pop()
+            continue
+
+        if tok.type == tokenize.STRING:
+            try:
+                lit_val = ast.literal_eval(tok.string)
+            except Exception:
+                continue
+            if not isinstance(lit_val, str) or old_selector not in lit_val:
+                continue
+            updated_val = lit_val.replace(old_selector, new_selector)
+            # Preserve original quote style when direct text replacement round-trips cleanly.
+            direct = tok.string.replace(old_selector, new_selector)
+            try:
+                if ast.literal_eval(direct) == updated_val:
+                    edits.append((tok, direct))
+                    continue
+            except Exception:
+                pass
+            edits.append((tok, repr(updated_val)))
+        elif (
+            fstring_middle_type is not None
+            and tok.type == fstring_middle_type
+            and old_selector in tok.string
+        ):
+            safe_new = new_selector.replace("{", "{{").replace("}", "}}")
+            quote = fstring_quote_stack[-1] if fstring_quote_stack else ""
+            if quote and len(quote) == 1 and quote in safe_new:
+                safe_new = safe_new.replace(quote, f"\\{quote}")
+            edits.append((tok, tok.string.replace(old_selector, safe_new)))
+
+    if not edits:
+        return code, 0
+
+    line_offsets: list[int] = [0]
+    for line in code.splitlines(keepends=True):
+        line_offsets.append(line_offsets[-1] + len(line))
+
+    replacements = [
+        (
+            line_offsets[tok.start[0] - 1] + tok.start[1],
+            line_offsets[tok.end[0] - 1] + tok.end[1],
+            repl,
+        )
+        for tok, repl in sorted(edits, key=lambda item: item[0].start)
+    ]
+    parts: list[str] = []
+    cursor = 0
+    for start, end, repl in replacements:
+        parts.append(code[cursor:start])
+        parts.append(repl)
+        cursor = end
+    parts.append(code[cursor:])
+    return "".join(parts), len(edits)
+
+
+def _collect_imported_modules(tree: ast.AST) -> frozenset[str]:
+    mods: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            mods.add(node.module)
+    return frozenset(mods)
+
+
+def _count_meaningful_assertions(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    count = 0
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assert):
+            # Ignore trivial tautological `assert True` / `assert 1`
+            if isinstance(node.test, ast.Constant) and bool(node.test.value):
+                continue
+            count += 1
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                if node.func.id == "expect" or node.func.id.startswith(("_assert", "assert_")):
+                    count += 1
+            elif isinstance(node.func, ast.Attribute):
+                if node.func.attr in {"raises", "assert_clean"} or node.func.attr.startswith(
+                    ("assert_", "assert")
+                ):
+                    count += 1
+    return count
+
+
+def _count_skip_markers(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    count = 0
+    for dec in fn.decorator_list:
+        for sub in ast.walk(dec):
+            if isinstance(sub, ast.Attribute) and sub.attr in _SKIP_DECORATOR_NAMES:
+                count += 1
+    for sub in ast.walk(fn):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr in {"skip", "xfail"}
+        ):
+            count += 1
+    return count
+
+
+def _validate_healed_code_integrity(original_code: str, candidate_code: str) -> list[str]:
+    """Ensure healed code preserves all original tests/assertions and adds no unsafe primitives."""
+    try:
+        orig_tree = ast.parse(original_code)
+    except SyntaxError:
+        return []
+    try:
+        cand_tree = ast.parse(candidate_code)
+    except SyntaxError as exc:
+        return [f"Healer produced invalid Python syntax: {exc}"]
+
+    issues: list[str] = []
+
+    orig_imports = _collect_imported_modules(orig_tree)
+
+    def _strip_lineno(msg: str) -> str:
+        return re.sub(r"^Line \d+: ", "", msg)
+
+    orig_unsafe = {
+        _strip_lineno(msg)
+        for msg in find_unsafe_python_issues(original_code, extra_allowed_imports=orig_imports)
+    }
+    cand_unsafe = find_unsafe_python_issues(candidate_code, extra_allowed_imports=orig_imports)
+    for item in cand_unsafe:
+        if _strip_lineno(item) not in orig_unsafe:
+            issues.append(f"Unsafe change rejected: {item}")
+
+    orig_tests: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
+        node.name: node
+        for node in orig_tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
+    }
+    cand_tests: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
+        node.name: node
+        for node in cand_tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
+    }
+
+    for test_name, orig_fn in orig_tests.items():
+        if test_name not in cand_tests:
+            issues.append(f"Healer removed original test function `{test_name}`.")
+            continue
+        cand_fn = cand_tests[test_name]
+        orig_asserts = _count_meaningful_assertions(orig_fn)
+        cand_asserts = _count_meaningful_assertions(cand_fn)
+        if cand_asserts < orig_asserts:
+            issues.append(
+                f"Healer weakened assertions in `{test_name}` ({cand_asserts} < {orig_asserts})."
+            )
+        if _count_skip_markers(cand_fn) > _count_skip_markers(orig_fn):
+            issues.append(f"Healer added skip/xfail marker to `{test_name}`.")
+
+    return issues
+
+
 def _create_draft_pr(rel_target: Path, patch_text: str, pr_body_path: Path, title: str) -> str:
+    if rel_target.is_absolute():
+        raise RuntimeError(
+            f"Refusing to create Draft PR for file outside repository root: {rel_target}"
+        )
+
+    clean_title = " ".join(str(title).splitlines()).strip()
+    if not clean_title:
+        clean_title = "fix(qa): heal drifted selector"
+
     status_proc = subprocess.run(
         ["git", "status", "--porcelain"],
         check=True,
@@ -81,6 +285,8 @@ def _create_draft_pr(rel_target: Path, patch_text: str, pr_body_path: Path, titl
 
     branch = f"heal/selector-drift-{int(time.time())}"
     subprocess.run(["git", "checkout", "-b", branch], check=True, capture_output=True, text=True)
+    committed = False
+    pushed = False
     try:
         subprocess.run(
             ["git", "apply", "-"],
@@ -91,12 +297,14 @@ def _create_draft_pr(rel_target: Path, patch_text: str, pr_body_path: Path, titl
         )
         subprocess.run(["git", "add", rel_target.as_posix()], check=True, capture_output=True, text=True)
         subprocess.run(
-            ["git", "commit", "-m", title],
+            ["git", "commit", "-m", clean_title],
             check=True,
             capture_output=True,
             text=True,
         )
+        committed = True
         subprocess.run(["git", "push", "-u", "origin", branch], check=True, capture_output=True, text=True)
+        pushed = True
         proc = subprocess.run(
             [
                 "gh",
@@ -104,7 +312,7 @@ def _create_draft_pr(rel_target: Path, patch_text: str, pr_body_path: Path, titl
                 "create",
                 "--draft",
                 "--title",
-                title,
+                clean_title,
                 "--body-file",
                 str(pr_body_path),
             ],
@@ -113,8 +321,14 @@ def _create_draft_pr(rel_target: Path, patch_text: str, pr_body_path: Path, titl
             text=True,
         )
         return proc.stdout.strip()
+    except Exception:
+        if not committed:
+            subprocess.run(["git", "reset", "--hard", "HEAD"], check=False, capture_output=True, text=True)
+        raise
     finally:
         subprocess.run(["git", "checkout", orig_ref], check=False, capture_output=True, text=True)
+        if not pushed:
+            subprocess.run(["git", "branch", "-D", branch], check=False, capture_output=True, text=True)
 
 
 def heal_test_file(
@@ -133,12 +347,15 @@ def heal_test_file(
     healer_dir.mkdir(parents=True, exist_ok=True)
 
     if not target_file.is_file():
-        return HealResult(
-            attempted=False,
-            healed=False,
-            verified_passing=False,
-            target_file=str(target_file),
-            rationale=f"Target test file not found: {target_file}",
+        return _write_heal_summary(
+            healer_dir,
+            HealResult(
+                attempted=False,
+                healed=False,
+                verified_passing=False,
+                target_file=str(target_file),
+                rationale=f"Target test file not found: {target_file}",
+            ),
         )
 
     has_sibling_conftest = (target_file.parent / "conftest.py").is_file()
@@ -151,6 +368,7 @@ def heal_test_file(
         stream_output=stream_output,
         headed=headed,
         slow_mo=slow_mo,
+        enforce_ast_safety=False,
     )
     if (
         initial_exec.total > 0
@@ -158,12 +376,15 @@ def heal_test_file(
         and initial_exec.failed == 0
         and initial_exec.errors == 0
     ):
-        return HealResult(
-            attempted=False,
-            healed=False,
-            verified_passing=True,
-            target_file=str(target_file),
-            rationale="Target test file already passes; no healing needed.",
+        return _write_heal_summary(
+            healer_dir,
+            HealResult(
+                attempted=False,
+                healed=False,
+                verified_passing=True,
+                target_file=str(target_file),
+                rationale="Target test file already passes; no healing needed.",
+            ),
         )
 
     original_code = target_file.read_text(encoding="utf-8")
@@ -180,51 +401,61 @@ def heal_test_file(
         f"Current HTML snapshot:\n```html\n{live_html}\n```"
     )
     invoke_cfg: RunnableConfig | None = {"callbacks": callbacks} if callbacks else None
-    proposal: HealProposal = structured_llm.invoke(prompt, config=invoke_cfg)
-
-    if (
-        proposal.old_selector
-        and proposal.old_selector in original_code
-        and proposal.new_selector.strip()
-    ):
-        candidate_code = original_code.replace(
-            proposal.old_selector, proposal.new_selector
-        ).rstrip() + "\n"
-    elif proposal.updated_code.strip():
-        candidate_code = proposal.updated_code.rstrip() + "\n"
-    else:
-        result = HealResult(
-            attempted=True,
-            healed=False,
-            verified_passing=False,
-            target_file=str(target_file),
-            old_selector=proposal.old_selector,
-            new_selector=proposal.new_selector,
-            rationale=(
-                "Healer could not locate `old_selector` in target file and returned no `updated_code`."
+    proposal: HealProposal | None = structured_llm.invoke(prompt, config=invoke_cfg)
+    if proposal is None:
+        return _write_heal_summary(
+            healer_dir,
+            HealResult(
+                attempted=True,
+                healed=False,
+                verified_passing=False,
+                target_file=str(target_file),
+                rationale="Healer model returned no structured HealProposal.",
             ),
         )
-        (healer_dir / "heal_summary.json").write_text(
-            json.dumps(result.model_dump(), indent=2), encoding="utf-8"
-        )
-        return result
 
-    try:
-        ast.parse(candidate_code)
-    except SyntaxError as exc:
-        result = HealResult(
-            attempted=True,
-            healed=False,
-            verified_passing=False,
-            target_file=str(target_file),
-            old_selector=proposal.old_selector,
-            new_selector=proposal.new_selector,
-            rationale=f"Healer produced invalid Python syntax: {exc}",
+    candidate_code = ""
+    if proposal.old_selector and proposal.new_selector.strip():
+        replaced, rep_count = _replace_selector_in_strings(
+            original_code, proposal.old_selector, proposal.new_selector
         )
-        (healer_dir / "heal_summary.json").write_text(
-            json.dumps(result.model_dump(), indent=2), encoding="utf-8"
+        if rep_count > 0:
+            candidate_code = replaced.rstrip() + "\n"
+
+    if not candidate_code and proposal.updated_code.strip():
+        candidate_code = proposal.updated_code.rstrip() + "\n"
+
+    if not candidate_code:
+        return _write_heal_summary(
+            healer_dir,
+            HealResult(
+                attempted=True,
+                healed=False,
+                verified_passing=False,
+                target_file=str(target_file),
+                old_selector=proposal.old_selector,
+                new_selector=proposal.new_selector,
+                rationale=(
+                    "Healer could not locate `old_selector` in string literals of target file "
+                    "and returned no `updated_code`."
+                ),
+            ),
         )
-        return result
+
+    integrity_issues = _validate_healed_code_integrity(original_code, candidate_code)
+    if integrity_issues:
+        return _write_heal_summary(
+            healer_dir,
+            HealResult(
+                attempted=True,
+                healed=False,
+                verified_passing=False,
+                target_file=str(target_file),
+                old_selector=proposal.old_selector,
+                new_selector=proposal.new_selector,
+                rationale="Healer rejected candidate patch: " + "; ".join(integrity_issues),
+            ),
+        )
 
     with tempfile.TemporaryDirectory(prefix="sharda_heal_") as tmp_heal_dir:
         tmp_heal_path = Path(tmp_heal_dir)
@@ -241,12 +472,14 @@ def heal_test_file(
             stream_output=stream_output,
             headed=headed,
             slow_mo=slow_mo,
+            enforce_ast_safety=False,
         )
     verified_passing = (
         after_exec.exit_code == 0
         and after_exec.passed > 0
         and after_exec.failed == 0
         and after_exec.errors == 0
+        and after_exec.skipped == 0
     )
 
     rel_target = _repo_relative_path(target_file)
@@ -262,12 +495,14 @@ def heal_test_file(
     patch_path = healer_dir / "heal.patch"
     patch_path.write_text(patch_text, encoding="utf-8")
 
-    pr_title = f"fix(qa): heal drifted selector `{proposal.old_selector}` -> `{proposal.new_selector}`"
+    clean_old = " ".join(proposal.old_selector.splitlines()).strip()
+    clean_new = " ".join(proposal.new_selector.splitlines()).strip()
+    pr_title = f"fix(qa): heal drifted selector `{clean_old}` -> `{clean_new}`"
     pr_body = (
         "### Automated Selector-Drift Heal Proposal (Advisory)\n\n"
         f"- **Target file:** `{rel_target.as_posix()}`\n"
-        f"- **Old selector:** `{proposal.old_selector}`\n"
-        f"- **New selector:** `{proposal.new_selector}`\n"
+        f"- **Old selector:** `{clean_old}`\n"
+        f"- **New selector:** `{clean_new}`\n"
         f"- **Verified passing after heal:** `{verified_passing}` "
         f"({after_exec.passed}/{after_exec.total} passed)\n\n"
         f"#### Rationale\n{proposal.rationale}\n\n"
@@ -280,22 +515,21 @@ def heal_test_file(
     if create_draft_pr and verified_passing and patch_text.strip():
         draft_pr_url = _create_draft_pr(rel_target, patch_text, pr_body_path, pr_title)
 
-    result = HealResult(
-        attempted=True,
-        healed=bool(patch_text.strip()),
-        verified_passing=verified_passing,
-        target_file=str(target_file),
-        old_selector=proposal.old_selector,
-        new_selector=proposal.new_selector,
-        rationale=proposal.rationale,
-        patch_path=str(patch_path),
-        pr_body_path=str(pr_body_path),
-        draft_pr_url=draft_pr_url,
+    return _write_heal_summary(
+        healer_dir,
+        HealResult(
+            attempted=True,
+            healed=bool(patch_text.strip()),
+            verified_passing=verified_passing,
+            target_file=str(target_file),
+            old_selector=proposal.old_selector,
+            new_selector=proposal.new_selector,
+            rationale=proposal.rationale,
+            patch_path=str(patch_path),
+            pr_body_path=str(pr_body_path),
+            draft_pr_url=draft_pr_url,
+        ),
     )
-    (healer_dir / "heal_summary.json").write_text(
-        json.dumps(result.model_dump(), indent=2), encoding="utf-8"
-    )
-    return result
 
 
 def healer_node(state: QAState) -> QAState:
@@ -313,20 +547,19 @@ def healer_node(state: QAState) -> QAState:
             heal_file = state["generated_test_path"]
 
     if not heal_file:
-        result = HealResult(
-            attempted=False,
-            healed=False,
-            verified_passing=False,
-            target_file="",
-            rationale="No selector_drift detected and no --heal-file provided.",
-        )
         healer_dir = out_dir / "healer"
         healer_dir.mkdir(parents=True, exist_ok=True)
-        result_dict = result.model_dump()
-        (healer_dir / "heal_summary.json").write_text(
-            json.dumps(result_dict, indent=2), encoding="utf-8"
+        result = _write_heal_summary(
+            healer_dir,
+            HealResult(
+                attempted=False,
+                healed=False,
+                verified_passing=False,
+                target_file="",
+                rationale="No selector_drift detected and no --heal-file provided.",
+            ),
         )
-        return {"heal_result": result_dict}
+        return {"heal_result": result.model_dump()}
 
     result = heal_test_file(
         target_file=Path(heal_file),

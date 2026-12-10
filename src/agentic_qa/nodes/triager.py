@@ -30,7 +30,9 @@ def triager_node(state: QAState) -> QAState:
         f"ExecutionResult:\n```json\n{json.dumps(state['execution'], indent=2)}\n```\n\n"
         f"Generated Test Code:\n```python\n{state['generated_test_code']}\n```"
     )
-    report: TriageReport = structured_llm.invoke(prompt)
+    report: TriageReport | None = structured_llm.invoke(prompt)
+    if report is None:
+        raise RuntimeError("Triager model returned no structured TriageReport.")
     exec_state = state["execution"]
     if exec_state.get("exit_code") == 0 and exec_state.get("failed", 0) == 0 and exec_state.get("errors", 0) == 0:
         report.overall_status = "healthy"
@@ -42,6 +44,8 @@ def triager_node(state: QAState) -> QAState:
         )
         if not has_actionable:
             report.should_open_issue = False
+        if report.overall_status == "healthy":
+            report.overall_status = "issues_found" if has_actionable else "test_generation_error"
 
     report_dict = report.model_dump()
 

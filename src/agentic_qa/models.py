@@ -197,7 +197,7 @@ class QAState(TypedDict, total=False):
     base_url: str
     fixtures_dir: str
     output_dir: str
-    model_name: str
+    model_name: str | None
     publish_issue: bool
     stream_output: bool
     headed: bool

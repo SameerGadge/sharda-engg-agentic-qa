@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import html
 import json
-import os
 from pathlib import Path
 import re
-import tempfile
 from typing import Any
 
-from agentic_qa.utils import collect_agentic_failures, parse_junit_xml_records
+from agentic_qa.utils import (
+    IST,
+    atomic_write_text,
+    collect_agentic_failures,
+    format_target_label,
+    parse_junit_xml_records,
+    read_json_if_exists,
+)
 
 
 MAX_HISTORY_ENTRIES = 30
-IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def _to_ist_timestamp(raw: str) -> str:
@@ -30,33 +34,15 @@ def _to_ist_timestamp(raw: str) -> str:
 
 
 def _format_target_label(raw: Any, fallback: str = "n/a") -> str:
-    text = str(raw or "").strip()
-    if not text:
-        return fallback
-    if text.startswith("http://127.0.0.1") or text.startswith("http://localhost"):
-        return f"local fixtures ({text})"
-    return text
+    return format_target_label(raw, fallback=fallback)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(text)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(path, text)
 
 
 def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    return read_json_if_exists(path)
 
 
 def _read_phase1_junit(junit_path: Path | None) -> dict[str, Any] | None:
@@ -85,18 +71,26 @@ def _enrich_phase3_scenarios(
     if not isinstance(scenarios, list):
         return benchmark
 
+    p3_root = p3_dir.resolve()
     enriched: list[dict[str, Any]] = []
     for raw in scenarios:
+        if not isinstance(raw, dict):
+            continue
         s = dict(raw)
-        scen_dir = p3_dir / str(s.get("scenario_id") or "")
+        scen_id = str(s.get("scenario_id") or "").strip()
+        try:
+            scen_dir = (p3_dir / scen_id).resolve() if scen_id else None
+        except (OSError, ValueError):
+            scen_dir = None
+        valid_scen_dir = scen_dir is not None and scen_dir.parent == p3_root
 
-        if s.get("phase1_failures") is None:
+        if valid_scen_dir and scen_dir is not None and s.get("phase1_failures") is None:
             junit_path = scen_dir / "phase1_junit.xml"
             if junit_path.is_file():
                 _, _, _, _, _, p1_fails = parse_junit_xml_records(junit_path)
                 s["phase1_failures"] = p1_fails
 
-        if s.get("agentic_failures") is None:
+        if valid_scen_dir and scen_dir is not None and s.get("agentic_failures") is None:
             scen_exec = _read_json_if_exists(scen_dir / "phase2a" / "execution.json")
             scen_triage = _read_json_if_exists(scen_dir / "phase2a" / "triage.json")
             if scen_exec or scen_triage:
@@ -324,9 +318,11 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     fp_p1 = _pct(p3_sum.get("false_positive_rate_phase1"))
     fp_ag = _pct(p3_sum.get("false_positive_rate_agentic"))
     heal_acc = _pct(p3_sum.get("healing_accuracy"))
-    tokens = p3_sum.get("total_tokens", 0)
-    est_usd = p3_sum.get("estimated_paid_equivalent_usd", 0.0)
-    latency = p3_sum.get("total_latency_seconds", 0.0)
+    tokens = int(p3_sum.get("total_tokens") or 0)
+    actual_usd = float(p3_sum.get("actual_free_tier_usd") or 0.0)
+    est_usd = float(p3_sum.get("estimated_paid_equivalent_usd") or 0.0)
+    latency = p3_sum.get("total_latency_seconds")
+    latency_str = html.escape(str(0.0 if latency is None else latency))
 
     # Benchmark scenario rows + full-width failure breakdown cards
     scenario_rows_html = ""
@@ -412,6 +408,9 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             )
         else:
             heal_cell = "—"
+        s_tokens = int(s.get("total_tokens") or 0)
+        s_lat = s.get("latency_seconds")
+        s_lat_str = html.escape(str(0 if s_lat is None else s_lat))
         scenario_rows_html += (
             f'<tr data-category="{html.escape(cat)}">'
             f"<td><code>{html.escape(scen_id)}</code></td>"
@@ -421,8 +420,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             f"<td>{html.escape(ag_cell)}{ag_pill}</td>"
             f"<td>{_badge(comb, 'ok' if (cat == 'baseline' and comb == 'No') or (cat != 'baseline' and comb == 'Yes') else 'bad')}</td>"
             f"<td>{heal_cell}</td>"
-            f"<td>{s.get('total_tokens', 0):,}</td>"
-            f"<td>{s.get('latency_seconds', 0)}s</td>"
+            f"<td>{s_tokens:,}</td>"
+            f"<td>{s_lat_str}s</td>"
             "</tr>\n"
         )
         if s_p1_fails or s_ag_fails:
@@ -526,7 +525,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             f"<strong><code>{html.escape(str(v.get('id', '')))}</code></strong> "
             f"{_badge(str(v.get('impact') or 'unknown'), 'warn')} — "
             f"{html.escape(str(v.get('help', '')))} "
-            f"<div class='small muted'>Nodes ({v.get('nodes_count', 0)}): {targets}</div>"
+            f"<div class='small muted'>Nodes ({html.escape(str(v.get('nodes_count', 0)))}): {targets}</div>"
             "</li>"
         )
     if not a11y_items_html:
@@ -540,7 +539,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             f"<strong>{html.escape(str(r.get('persona_name', '')))}</strong> "
             f"<code>{html.escape(str(r.get('viewport', '')))}</code> — "
             f"Goal completed: {_badge(str(r.get('goal_completed')), _status_tone(str(r.get('goal_completed'))))}, "
-            f"Clarity: <strong>{r.get('clarity_score')}/5</strong>"
+            f"Clarity: <strong>{html.escape(str(r.get('clarity_score', 'n/a')))}/5</strong>"
             "</li>"
         )
     if not persona_items_html:
@@ -1063,8 +1062,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       </article>
       <article class="card">
         <h2>Token Cost &amp; Latency</h2>
-        <div class="metric">${p3_sum.get('actual_free_tier_usd', 0.0):.2f} <span class="sub">(est. ${est_usd:.4f})</span></div>
-        <div class="sub">{tokens:,} tokens · {latency}s total</div>
+        <div class="metric">${actual_usd:.2f} <span class="sub">(est. ${est_usd:.4f})</span></div>
+        <div class="sub">{tokens:,} tokens · {latency_str}s total</div>
       </article>
     </section>
 
@@ -1335,7 +1334,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
           }} catch (e) {{}}
         }}
         d.addEventListener('toggle', function () {{
-          if (storeKey) {{
+          if (storeKey && !printPrepared) {{
             try {{ localStorage.setItem(storeKey, d.open ? 'open' : 'closed'); }} catch (e) {{}}
           }}
           syncToggleSectionsLabel();
@@ -1407,7 +1406,20 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
           .replace(/&/g, '&amp;')
           .replace(/</g, '&lt;')
           .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;');
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }}
+      function parseJsonResponse(r) {{
+        return r.text().then(function (txt) {{
+          var data = null;
+          try {{ data = txt ? JSON.parse(txt) : null; }} catch (e) {{}}
+          if (!r.ok) {{
+            var msg = (data && data.error) ? data.error : ('HTTP ' + r.status + (txt ? ': ' + txt.slice(0, 200) : ''));
+            throw new Error(msg);
+          }}
+          if (data === null) throw new Error('Invalid JSON response from server.');
+          return data;
+        }});
       }}
       var enqFilterButtons = document.querySelectorAll('.filter-btn[data-enq-filter]');
       var activeEnqFilter = 'all';
@@ -1527,7 +1539,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
                 method: 'POST',
                 headers: {{ 'Content-Type': 'application/json' }},
                 body: JSON.stringify({{ csv_text: csvText, dataset_name: currentDatasetName, target: target }})
-              }}).then(function (r) {{ return r.json(); }}).then(function (data) {{
+              }}).then(parseJsonResponse).then(function (data) {{
                 if (!data.ok) throw new Error(data.error || 'Run failed');
                 renderEnquiryResults(data.payload);
                 if (statusEl) statusEl.textContent = 'Done: ' + data.payload.passed + '/' + data.payload.total + ' passed.';
@@ -1547,8 +1559,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
 
 
 def default_pdf_filename(now: datetime | None = None) -> str:
-    """Return a timestamped default PDF filename for versioned reports."""
-    ts = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    """Return a timestamped default PDF filename (IST) for versioned reports."""
+    ts = (now or datetime.now(IST)).strftime("%Y%m%d_%H%M%S")
     return f"qa_report_{ts}.pdf"
 
 
@@ -1614,12 +1626,12 @@ def generate_dashboard(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentic-dashboard",
-        description="Phase 4A: Generate static QA dashboard from Phase 1-3 artifacts.",
+        description="Phase 4A: Serve both interactive QA dashboards (or export static HTML/PDF).",
     )
     parser.add_argument(
         "--artifacts-dir",
         default="artifacts",
-        help="Root directory containing phase2a/, phase2b/, and phase3/ artifacts.",
+        help="Root directory containing phase1/, phase2a/, phase2b/, phase3/, and enquiry_tests/ artifacts.",
     )
     parser.add_argument(
         "--output-dir",
@@ -1627,14 +1639,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output directory for index.html and dashboard_data.json.",
     )
     parser.add_argument(
+        "--lab-output-dir",
+        default=None,
+        help="Output directory for standalone Enquiry Lab HTML (default: <artifacts-dir>/enquiry_lab).",
+    )
+    parser.add_argument(
         "--phase1-junit",
         default=None,
-        help="Optional JUnit XML path from a Phase 1 pytest run.",
+        help="Optional JUnit XML path from a Phase 1 pytest run (auto-detects <artifacts-dir>/phase1/junit.xml).",
     )
     parser.add_argument(
         "--pdf",
         action="store_true",
-        help="Also export the generated dashboard report as a timestamped PDF (<output-dir>/qa_report_<YYYYMMDD_HHMMSS>.pdf unless --pdf-path is set).",
+        help="Export the generated dashboard report as a timestamped PDF and exit (unless --serve is also passed).",
     )
     parser.add_argument(
         "--pdf-path",
@@ -1642,43 +1659,56 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional output path for the exported PDF report (implies --pdf).",
     )
     parser.add_argument(
+        "--static-only",
+        action="store_true",
+        help="Generate static HTML/JSON artifacts and exit without starting the HTTP servers.",
+    )
+    parser.add_argument(
         "--serve",
         action="store_true",
-        help="Serve the interactive QA dashboard locally with CSV enquiry test upload/generation.",
+        help="Explicitly start the interactive dashboard server(s) (default when neither --static-only nor --pdf is set).",
+    )
+    parser.add_argument(
+        "--no-lab",
+        action="store_true",
+        help="Serve only the Main QA Dashboard on --port without starting the standalone Enquiry Lab port.",
     )
     parser.add_argument(
         "--host",
         default="127.0.0.1",
-        help="Bind host for --serve (default: 127.0.0.1).",
+        help="Bind host (default: 127.0.0.1).",
     )
     parser.add_argument(
         "--port",
         type=int,
         default=8000,
-        help="Bind port for --serve (default: 8000).",
+        help="Bind port for Main QA Dashboard (default: 8000).",
+    )
+    parser.add_argument(
+        "--lab-port",
+        type=int,
+        default=8010,
+        help="Bind port for standalone Enquiry Lab dashboard (default: 8010).",
     )
     parser.add_argument(
         "--fixtures",
         default="fixtures",
-        help="Path to local static mirror when running CSV tests against Local Fixtures in --serve mode.",
+        help="Path to local static mirror when running CSV tests against Local Fixtures.",
     )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    artifacts_dir = Path(args.artifacts_dir)
     output_dir = Path(args.output_dir)
-    if args.serve:
-        from agentic_qa.dashboard_server import serve_dashboard
+    lab_output_dir = Path(args.lab_output_dir) if args.lab_output_dir else (artifacts_dir / "enquiry_lab")
 
-        return serve_dashboard(
-            artifacts_dir=Path(args.artifacts_dir),
-            output_dir=output_dir,
-            host=args.host,
-            port=args.port,
-            fixtures_dir=Path(args.fixtures),
-            phase1_junit=Path(args.phase1_junit) if args.phase1_junit else None,
-        )
+    phase1_junit: Path | None = Path(args.phase1_junit) if args.phase1_junit else None
+    if phase1_junit is None:
+        default_junit = artifacts_dir / "phase1" / "junit.xml"
+        if default_junit.is_file():
+            phase1_junit = default_junit
 
     pdf_path: Path | None = None
     if args.pdf_path:
@@ -1686,16 +1716,43 @@ def main(argv: list[str] | None = None) -> int:
     elif args.pdf:
         pdf_path = output_dir / default_pdf_filename()
 
-    html_path = generate_dashboard(
-        artifacts_dir=Path(args.artifacts_dir),
+    should_serve = not args.static_only and (args.serve or pdf_path is None)
+
+    if pdf_path is not None or not should_serve:
+        html_path = generate_dashboard(
+            artifacts_dir=artifacts_dir,
+            output_dir=output_dir,
+            phase1_junit=phase1_junit,
+            pdf_path=pdf_path,
+        )
+        print(f"Dashboard generated: {html_path}")
+        if pdf_path is not None:
+            print(f"PDF report generated: {pdf_path}")
+        if not should_serve:
+            return 0
+
+    from agentic_qa.dashboard_server import serve_dashboard, serve_dashboards
+
+    if args.no_lab:
+        return serve_dashboard(
+            artifacts_dir=artifacts_dir,
+            output_dir=output_dir,
+            host=args.host,
+            port=args.port,
+            fixtures_dir=Path(args.fixtures),
+            phase1_junit=phase1_junit,
+        )
+
+    return serve_dashboards(
+        artifacts_dir=artifacts_dir,
         output_dir=output_dir,
-        phase1_junit=Path(args.phase1_junit) if args.phase1_junit else None,
-        pdf_path=pdf_path,
+        lab_output_dir=lab_output_dir,
+        host=args.host,
+        port=args.port,
+        lab_port=args.lab_port,
+        fixtures_dir=Path(args.fixtures),
+        phase1_junit=phase1_junit,
     )
-    print(f"Dashboard generated: {html_path}")
-    if pdf_path is not None:
-        print(f"PDF report generated: {pdf_path}")
-    return 0
 
 
 if __name__ == "__main__":

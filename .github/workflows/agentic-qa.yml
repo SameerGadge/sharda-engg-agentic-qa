@@ -52,25 +52,29 @@ jobs:
       - name: Run Phase 2A LangGraph pipeline
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_MODEL: ${{ inputs.model }}
         run: |
           agentic-qa \
-            --target "${{ inputs.target || 'fixtures' }}" \
+            --target "${INPUT_TARGET:-fixtures}" \
             --fixtures fixtures \
             --output-dir artifacts/phase2a \
-            --model "${{ inputs.model || 'gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite' }}"
+            --model "${INPUT_MODEL:-gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite}"
 
       - name: Run Phase 2B Extensions
         if: ${{ inputs.run_phase2b }}
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_MODEL: ${{ inputs.model }}
         run: |
           agentic-qa \
             --phase2b \
             --with-personas \
-            --target "${{ inputs.target || 'fixtures' }}" \
+            --target "${INPUT_TARGET:-fixtures}" \
             --fixtures fixtures \
             --output-dir artifacts/phase2b \
-            --model "${{ inputs.model || 'gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite' }}"
+            --model "${INPUT_MODEL:-gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite}"
 
       - name: Upload Phase 2 artifacts
         if: always()
@@ -102,6 +106,7 @@ jobs:
       - name: Open GitHub issue when triage recommends it
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
           if [ ! -f artifacts/phase2a/summary.json ]; then
             echo "No summary.json produced; skipping."
@@ -109,8 +114,8 @@ jobs:
           fi
           SHOULD_OPEN=$(python3 -c 'import json; print(json.load(open("artifacts/phase2a/summary.json")).get("should_open_issue", False))')
           if [ "$SHOULD_OPEN" = "True" ]; then
-            TITLE=$(python3 -c 'import json; print(json.load(open("artifacts/phase2a/summary.json"))["issue_title"])')
-            gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body-file artifacts/phase2a/issue_draft.md
+            TITLE=$(python3 -c 'import json; print((json.load(open("artifacts/phase2a/summary.json")).get("issue_title") or "[Advisory QA] Issues detected").strip())')
+            gh issue create --repo "$GITHUB_REPO" --title "$TITLE" --body-file artifacts/phase2a/issue_draft.md
           else
             echo "Triage status healthy / no issue recommended."
           fi

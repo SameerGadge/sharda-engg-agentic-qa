@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from playwright.sync_api import Page, expect
 
+from tests.conftest import FirstPartyDiagnostics
+
 
 EXPECTED_TITLE = "Sharda Engineering Works, Nagpur | Machining and Auto Repair"
 EXPECTED_CANONICAL = "https://sharda-engg.in/"
@@ -44,7 +46,10 @@ def test_title_meta_description_and_canonical(home_page: Page) -> None:
     assert canonical.get_attribute("href") == EXPECTED_CANONICAL
 
 
-def test_header_nav_and_all_hash_anchors_resolve(home_page: Page) -> None:
+def test_header_nav_and_all_hash_anchors_resolve(
+    home_page: Page,
+    diagnostics: FirstPartyDiagnostics,
+) -> None:
     nav_links = home_page.locator("#site-nav a")
     expect(nav_links).to_have_count(len(EXPECTED_NAV_ANCHORS))
 
@@ -71,9 +76,14 @@ def test_header_nav_and_all_hash_anchors_resolve(home_page: Page) -> None:
         home_page.locator(f'#site-nav a[href="{href}"]').click()
         target = home_page.locator(href)
         expect(target).to_be_visible()
+    diagnostics.assert_clean()
 
 
-def test_mobile_menu_toggle_and_no_overflow_at_375px(page: Page, base_url: str) -> None:
+def test_mobile_menu_toggle_and_no_overflow_at_375px(
+    page: Page,
+    base_url: str,
+    diagnostics: FirstPartyDiagnostics,
+) -> None:
     page.set_viewport_size({"width": 375, "height": 812})
     page.goto(base_url, wait_until="load")
 
@@ -83,6 +93,7 @@ def test_mobile_menu_toggle_and_no_overflow_at_375px(page: Page, base_url: str) 
     expect(toggle).to_be_visible()
     expect(toggle).to_have_attribute("aria-expanded", "false")
     expect(nav).to_be_hidden()
+    diagnostics.assert_clean()
     _assert_no_horizontal_overflow(page)
 
     # Open mobile menu
@@ -96,6 +107,7 @@ def test_mobile_menu_toggle_and_no_overflow_at_375px(page: Page, base_url: str) 
     nav.locator('a[href="#services"]').click()
     expect(toggle).to_have_attribute("aria-expanded", "false")
     expect(nav).to_be_hidden()
+    diagnostics.assert_clean()
 
     # Clicking toggle opens and closes cleanly
     toggle.click()
@@ -104,3 +116,4 @@ def test_mobile_menu_toggle_and_no_overflow_at_375px(page: Page, base_url: str) 
     toggle.click()
     expect(toggle).to_have_attribute("aria-expanded", "false")
     expect(nav).to_be_hidden()
+    diagnostics.assert_clean()

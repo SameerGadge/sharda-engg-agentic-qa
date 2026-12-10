@@ -49,13 +49,16 @@ jobs:
 
       - name: Run Phase 1 for JUnit metrics
         continue-on-error: true
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
         run: |
           mkdir -p artifacts/phase1
-          pytest tests -v --target "${{ inputs.target || 'fixtures' }}" --junitxml artifacts/phase1/junit.xml
+          pytest tests -v --target "${INPUT_TARGET:-fixtures}" --junitxml artifacts/phase1/junit.xml
 
       - name: Generate static dashboard
         run: |
           agentic-dashboard \
+            --static-only \
             --artifacts-dir artifacts \
             --output-dir artifacts/dashboard \
             --phase1-junit artifacts/phase1/junit.xml

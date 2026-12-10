@@ -5,6 +5,8 @@ from urllib.parse import parse_qs, quote, urlparse
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests.conftest import FirstPartyDiagnostics
+
 
 WHATSAPP_NUMBER = "918975590977"
 ERR_MISSING_NAME = "Please enter your name."
@@ -47,6 +49,7 @@ def _get_opened_windows(page: Page) -> list[dict[str, str | None]]:
 def test_enquiry_form_rejects_empty_and_whitespace_inputs(
     page: Page,
     base_url: str,
+    diagnostics: FirstPartyDiagnostics,
     name: str,
     phone: str,
     expected_error: str,
@@ -79,11 +82,13 @@ def test_enquiry_form_rejects_empty_and_whitespace_inputs(
         expect(phone_input).to_be_focused()
 
     assert _get_opened_windows(page) == []
+    diagnostics.assert_clean()
 
 
 def test_enquiry_form_rejects_invalid_names_and_indian_phones(
     page: Page,
     base_url: str,
+    diagnostics: FirstPartyDiagnostics,
 ) -> None:
     _stub_window_open(page)
     page.goto(base_url, wait_until="load")
@@ -117,11 +122,13 @@ def test_enquiry_form_rejects_invalid_names_and_indian_phones(
         expect(phone_input).to_be_focused()
 
     assert _get_opened_windows(page) == []
+    diagnostics.assert_clean()
 
 
 def test_enquiry_form_accessibility_attributes_and_error_recovery(
     page: Page,
     base_url: str,
+    diagnostics: FirstPartyDiagnostics,
 ) -> None:
     _stub_window_open(page)
     page.goto(base_url, wait_until="load")
@@ -162,6 +169,7 @@ def test_enquiry_form_accessibility_attributes_and_error_recovery(
     expect(name_input).to_have_attribute("aria-invalid", "false")
     expect(phone_input).to_have_attribute("aria-invalid", "false")
     assert len(_get_opened_windows(page)) == 1
+    diagnostics.assert_clean()
 
 
 @pytest.mark.parametrize(
@@ -202,6 +210,7 @@ def test_enquiry_form_accessibility_attributes_and_error_recovery(
 def test_enquiry_form_builds_exact_whatsapp_url_and_message(
     page: Page,
     base_url: str,
+    diagnostics: FirstPartyDiagnostics,
     raw_name: str,
     expected_name: str,
     raw_phone: str,
@@ -256,3 +265,4 @@ def test_enquiry_form_builds_exact_whatsapp_url_and_message(
     assert parsed.netloc == "wa.me"
     assert parsed.path == f"/{WHATSAPP_NUMBER}"
     assert parse_qs(parsed.query, strict_parsing=True) == {"text": [expected_msg]}
+    diagnostics.assert_clean()
