@@ -254,12 +254,16 @@ def normalize_languages(indic_languages: Sequence[str] | str | None) -> list[str
     if isinstance(indic_languages, str):
         parts = [p.strip() for p in re.split(r"[,;\n]+", indic_languages)]
         items = [p for p in parts if p]
-    else:
+    elif isinstance(indic_languages, (list, tuple)):
         for raw in indic_languages:
-            for part in re.split(r"[,;\n]+", str(raw)):
+            if not isinstance(raw, str):
+                raise ValueError("indic_languages items must be strings.")
+            for part in re.split(r"[,;\n]+", raw):
                 cleaned = part.strip()
                 if cleaned:
                     items.append(cleaned)
+    else:
+        raise ValueError("indic_languages must be a string or list of strings.")
 
     deduped: list[str] = []
     seen: set[str] = set()
@@ -281,8 +285,16 @@ def normalize_edge_cases(edge_cases: Sequence[str] | str | None) -> list[str]:
 
     if isinstance(edge_cases, str):
         raw_items = [p.strip() for p in re.split(r"[,;\s]+", edge_cases) if p.strip()]
+    elif isinstance(edge_cases, (list, tuple)):
+        raw_items = []
+        for p in edge_cases:
+            if not isinstance(p, str):
+                raise ValueError("edge_cases items must be strings.")
+            cleaned = p.strip()
+            if cleaned:
+                raw_items.append(cleaned)
     else:
-        raw_items = [str(p).strip() for p in edge_cases if str(p).strip()]
+        raise ValueError("edge_cases must be a string or list of strings.")
 
     if not raw_items:
         raise ValueError("At least one edge-case category must be selected.")
@@ -715,9 +727,12 @@ def _parse_generated_cases(
             suffix += 1
         seen_ids.add(case_id)
 
-        name = str(item.get("name") or "").replace("\r", "").replace("\n", "")
-        phone = str(item.get("phone") or "").replace("\r", "").replace("\n", "")
-        expected_error = str(item.get("expected_error") or "").strip()
+        raw_name = item.get("name")
+        raw_phone = item.get("phone")
+        raw_err = item.get("expected_error")
+        name = ("" if raw_name is None else str(raw_name)).replace("\r", "").replace("\n", "")
+        phone = ("" if raw_phone is None else str(raw_phone)).replace("\r", "").replace("\n", "")
+        expected_error = ("" if raw_err is None else str(raw_err)).strip()
         cases.append(
             EnquiryTestCase(
                 case_id=case_id,
@@ -730,7 +745,7 @@ def _parse_generated_cases(
             break
 
     if not cases:
-        raise ValueError("No valid enquiry test rows could be parsed from model output.")
+        raise ModelOutputError("No valid enquiry test rows could be parsed from model output.")
     return _postprocess_cases(cases, mismatches_out=mismatches_out)
 
 

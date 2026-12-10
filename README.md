@@ -99,7 +99,7 @@ Runs via `agentic-qa --phase2b`:
 .
 ├── .agents/rules/project-context.md   # Architecture, phases, and safety guardrails
 ├── .github/workflows/
-│   ├── ci.yml                         # Phase 1 blocking CI gate (live site, read-only)
+│   ├── ci.yml                         # Phase 1 blocking CI gate (fixtures on PR/push, live on nightly)
 │   ├── agentic-qa.yml                 # Phase 2A/2B advisory workflow (sandboxed + issue job)
 │   └── dashboard.yml                  # Phase 4A static dashboard builder & Pages deploy
 ├── docs/
@@ -118,12 +118,13 @@ Runs via `agentic-qa --phase2b`:
 │   ├── enquiry_synthetic.py           # `agentic-enquiry-generate` standalone Gemini generator
 │   ├── enquiry_tests.py               # 4-column CSV ingestion, Playwright runner & history
 │   ├── graph.py / phase2b_graph.py    # LangGraph state machines
-│   ├── llm.py                         # Gemini API client config
+│   ├── llm.py                         # Gemini API client & automatic failover wrapper
+│   ├── model_rotation.py              # Round-robin model rotation & cross-process quota cooldowns
 │   ├── models.py                      # Pydantic schemas & QAState
 │   ├── observability.py               # Token/cost tracker & Langfuse tracing
 │   ├── pipeline.py                    # `agentic-pipeline` full end-to-end runner
-│   ├── server.py                      # Local ephemeral static HTTP server (`_QuietThreadingHTTPServer`)
-│   └── utils.py                       # First-party origin helper
+│   ├── server.py                      # Local ephemeral static HTTP server (IPv4/IPv6 quiet server)
+│   └── utils.py                       # AST sandbox, first-party origin, JUnit & safe-href helpers
 ├── tests/                             # Phase 1 deterministic Playwright suite
 ├── tests_agentic/                     # Unit & integration tests for Phases 2A–4A & CSV CLI
 ├── .env.example

@@ -114,6 +114,80 @@ def _normalize_header(name: str) -> str:
     return name.strip().lstrip("\ufeff").lower().replace("-", "_").replace(" ", "_")
 
 
+def load_enquiry_csv_text(csv_text: str, *, source_name: str = "<input>") -> list[EnquiryTestCase]:
+    """Parse and validate enquiry test cases from UTF-8 CSV text in memory."""
+    cleaned_text = csv_text.lstrip("\ufeff")
+    try:
+        reader = csv.DictReader(io.StringIO(cleaned_text, newline=""))
+        if not reader.fieldnames:
+            raise ValueError(f"CSV dataset is empty or missing a header row: {source_name}")
+
+        header_map: dict[str, str] = {}
+        for col in reader.fieldnames:
+            if not col:
+                continue
+            norm = _normalize_header(col)
+            if norm in header_map:
+                raise ValueError(
+                    f"CSV dataset {source_name} contains duplicate column '{norm}' ({header_map[norm]!r} and {col!r})."
+                )
+            header_map[norm] = col
+
+        missing = [col for col in CSV_COLUMNS if col not in header_map]
+        if missing:
+            raise ValueError(
+                f"CSV dataset {source_name} is missing required column(s): {', '.join(missing)}. "
+                f"Expected columns: {', '.join(CSV_COLUMNS)}"
+            )
+
+        cases: list[EnquiryTestCase] = []
+        for row_idx, raw_row in enumerate(reader, start=2):
+            extra_cols = raw_row.get(None)
+            if extra_cols:
+                case_hint = (raw_row.get(header_map["case_id"]) or "").strip() or f"row-{row_idx - 1}"
+                raise ValueError(
+                    f"Row {row_idx} ({case_hint}) in {source_name} has extra unquoted comma(s): {extra_cols!r}. "
+                    "Wrap fields containing commas (such as expected_error messages) in double quotes."
+                )
+            raw_vals = [raw_row.get(header_map[c]) for c in CSV_COLUMNS]
+            if all(v is None or not str(v).strip() for v in raw_vals):
+                continue
+            if any(v is None for v in raw_vals):
+                case_hint = (raw_row.get(header_map["case_id"]) or "").strip() or f"row-{row_idx - 1}"
+                raise ValueError(
+                    f"Row {row_idx} ({case_hint}) in {source_name} is missing required column value(s) "
+                    "(truncated row or unclosed quote)."
+                )
+            case_id = (raw_row.get(header_map["case_id"]) or "").strip()
+            name = raw_row.get(header_map["name"]) or ""
+            phone = raw_row.get(header_map["phone"]) or ""
+            expected_error = (raw_row.get(header_map["expected_error"]) or "").strip()
+
+            if not case_id and not name and not phone and not expected_error:
+                continue
+
+            if not case_id:
+                case_id = f"row-{row_idx - 1}"
+
+            try:
+                cases.append(
+                    EnquiryTestCase(
+                        case_id=case_id,
+                        name=name,
+                        phone=phone,
+                        expected_error=expected_error,
+                    )
+                )
+            except Exception as exc:
+                raise ValueError(f"Invalid row {row_idx} ({case_id}) in {source_name}: {exc}") from exc
+    except csv.Error as exc:
+        raise ValueError(f"Malformed CSV in {source_name}: {exc}") from exc
+
+    if not cases:
+        raise ValueError(f"CSV dataset {source_name} contains no test rows.")
+    return cases
+
+
 def load_enquiry_csv(csv_path: str | Path) -> list[EnquiryTestCase]:
     """Load and validate enquiry test cases from a UTF-8 CSV file."""
     path = Path(csv_path)
@@ -121,77 +195,10 @@ def load_enquiry_csv(csv_path: str | Path) -> list[EnquiryTestCase]:
         raise FileNotFoundError(f"CSV dataset not found: {path}")
 
     try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            if not reader.fieldnames:
-                raise ValueError(f"CSV dataset is empty or missing a header row: {path}")
-
-            header_map: dict[str, str] = {}
-            for col in reader.fieldnames:
-                if not col:
-                    continue
-                norm = _normalize_header(col)
-                if norm in header_map:
-                    raise ValueError(
-                        f"CSV dataset {path} contains duplicate column '{norm}' ({header_map[norm]!r} and {col!r})."
-                    )
-                header_map[norm] = col
-
-            missing = [col for col in CSV_COLUMNS if col not in header_map]
-            if missing:
-                raise ValueError(
-                    f"CSV dataset {path} is missing required column(s): {', '.join(missing)}. "
-                    f"Expected columns: {', '.join(CSV_COLUMNS)}"
-                )
-
-            cases: list[EnquiryTestCase] = []
-            for row_idx, raw_row in enumerate(reader, start=2):
-                extra_cols = raw_row.get(None)
-                if extra_cols:
-                    case_hint = (raw_row.get(header_map["case_id"]) or "").strip() or f"row-{row_idx - 1}"
-                    raise ValueError(
-                        f"Row {row_idx} ({case_hint}) in {path} has extra unquoted comma(s): {extra_cols!r}. "
-                        "Wrap fields containing commas (such as expected_error messages) in double quotes."
-                    )
-                raw_vals = [raw_row.get(header_map[c]) for c in CSV_COLUMNS]
-                if all(v is None or not str(v).strip() for v in raw_vals):
-                    continue
-                if any(v is None for v in raw_vals):
-                    case_hint = (raw_row.get(header_map["case_id"]) or "").strip() or f"row-{row_idx - 1}"
-                    raise ValueError(
-                        f"Row {row_idx} ({case_hint}) in {path} is missing required column value(s) "
-                        "(truncated row or unclosed quote)."
-                    )
-                case_id = (raw_row.get(header_map["case_id"]) or "").strip()
-                name = raw_row.get(header_map["name"]) or ""
-                phone = raw_row.get(header_map["phone"]) or ""
-                expected_error = (raw_row.get(header_map["expected_error"]) or "").strip()
-
-                if not case_id and not name and not phone and not expected_error:
-                    continue
-
-                if not case_id:
-                    case_id = f"row-{row_idx - 1}"
-
-                try:
-                    cases.append(
-                        EnquiryTestCase(
-                            case_id=case_id,
-                            name=name,
-                            phone=phone,
-                            expected_error=expected_error,
-                        )
-                    )
-                except Exception as exc:
-                    raise ValueError(f"Invalid row {row_idx} ({case_id}) in {path}: {exc}") from exc
+        csv_text = path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ValueError(f"CSV dataset {path} must be valid UTF-8 text: {exc}") from exc
-    except csv.Error as exc:
-        raise ValueError(f"Malformed CSV in {path}: {exc}") from exc
-
-    if not cases:
-        raise ValueError(f"CSV dataset {path} contains no test rows.")
-    return cases
+    return load_enquiry_csv_text(csv_text, source_name=str(path))
 
 
 def _evaluate_case_outcome(

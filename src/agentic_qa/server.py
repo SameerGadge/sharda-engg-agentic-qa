@@ -3,10 +3,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 from pathlib import Path
+import socket
 import sys
 import threading
-from typing import Iterator
+from typing import Any, Iterator
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
@@ -24,6 +26,29 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
         if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
             return
         super().handle_error(request, client_address)
+
+
+class _QuietThreadingHTTPServerV6(_QuietThreadingHTTPServer):
+    """IPv6 variant of _QuietThreadingHTTPServer for binds such as `::1`."""
+
+    address_family = socket.AF_INET6
+
+
+def create_quiet_http_server(
+    host: str,
+    port: int,
+    handler: Any,
+) -> _QuietThreadingHTTPServer:
+    """Create an IPv4 or IPv6 quiet ThreadingHTTPServer matching *host*."""
+    clean_host = host.strip().strip("[]")
+    is_ipv6 = False
+    if clean_host:
+        try:
+            is_ipv6 = ipaddress.ip_address(clean_host).version == 6
+        except ValueError:
+            is_ipv6 = ":" in clean_host
+    server_cls = _QuietThreadingHTTPServerV6 if is_ipv6 else _QuietThreadingHTTPServer
+    return server_cls((clean_host or host, port), handler)
 
 
 @contextmanager

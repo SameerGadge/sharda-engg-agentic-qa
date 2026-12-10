@@ -12,6 +12,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from agentic_qa.model_rotation import (
     DEFAULT_GEMINI_MODEL,
     ROTATION_MODELS,
+    get_model_cooldown_expiry,
     is_failover_error,
     is_model_cooling_down,
     mark_model_rate_limited,
@@ -31,14 +32,17 @@ logger = logging.getLogger(__name__)
 def get_gemini_api_key() -> str:
     """Load and return GEMINI_API_KEY (or GOOGLE_API_KEY) from env / .env."""
     load_dotenv()
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
-    if not api_key.strip():
+    api_key = (
+        (os.environ.get("GEMINI_API_KEY") or "").strip()
+        or (os.environ.get("GOOGLE_API_KEY") or "").strip()
+    )
+    if not api_key:
         raise RuntimeError(
             "Missing GEMINI_API_KEY (or GOOGLE_API_KEY). "
             "Set it in your environment or .env file (see .env.example) using a free "
             "Google AI Studio key."
         )
-    return api_key.strip()
+    return api_key
 
 
 def _create_chat_model(
@@ -80,7 +84,6 @@ class _RotatingFallbackLLM(Runnable[Any, Any]):
             primary_model,
             *(m for m in fallback_models if m != primary_model),
         )
-        self._fallback_models = tuple(m for m in self._model_pool if m != primary_model)
         self._api_key = api_key
         self._temperature = temperature
         self._structured_schema = structured_schema
@@ -122,10 +125,25 @@ class _RotatingFallbackLLM(Runnable[Any, Any]):
             active_runnable = self._active_runnable
             pool = self._model_pool
 
-        candidates: list[tuple[str, Any | None]] = [(active_model, active_runnable)]
+        raw_candidates: list[tuple[str, Any | None]] = [(active_model, active_runnable)]
         for fb in pool:
             if fb != active_model:
-                candidates.append((fb, None))
+                raw_candidates.append((fb, None))
+
+        # Partition so healthy models run first and cooling models stay at the tail
+        # sorted by soonest expiry as last-resort fallbacks if every healthy model fails.
+        healthy_candidates: list[tuple[str, Any | None]] = []
+        cooling_candidates: list[tuple[float, int, str, Any | None]] = []
+        for pos, (m_name, prebuilt_runnable) in enumerate(raw_candidates):
+            expiry = get_model_cooldown_expiry(m_name)
+            if expiry > 0.0:
+                cooling_candidates.append((expiry, pos, m_name, prebuilt_runnable))
+            else:
+                healthy_candidates.append((m_name, prebuilt_runnable))
+        cooling_candidates.sort(key=lambda item: (item[0], item[1]))
+        candidates: list[tuple[str, Any | None]] = healthy_candidates + [
+            (m_name, prebuilt_runnable) for _, _, m_name, prebuilt_runnable in cooling_candidates
+        ]
 
         tried: set[str] = set()
         skipped_same_bucket: set[str] = set()

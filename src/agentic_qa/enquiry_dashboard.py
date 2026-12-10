@@ -21,6 +21,7 @@ from agentic_qa.utils import (
     atomic_write_text,
     format_target_label,
     read_json_if_exists,
+    safe_href,
     to_ist_timestamp,
 )
 
@@ -128,15 +129,7 @@ def _safe_float(val: Any, default: float | None = None) -> float | None:
 
 
 def _safe_href(href: str | None) -> str | None:
-    if not href:
-        return None
-    cleaned = href.strip()
-    if not cleaned:
-        return None
-    lower = cleaned.lower()
-    if lower.startswith(("http://", "https://")) or ("://" not in lower and not lower.startswith(("javascript:", "data:", "vbscript:"))):
-        return cleaned
-    return None
+    return safe_href(href)
 
 
 def _format_results_html(kind: str, status: str, res: dict[str, Any]) -> str:

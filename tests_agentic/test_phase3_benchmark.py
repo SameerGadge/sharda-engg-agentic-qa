@@ -161,8 +161,10 @@ def test_benchmark_filtered_scenario_computes_clean_baseline_a11y_and_disables_t
     scen = payload["scenarios"][0]
     assert scen["new_a11y_violations"] == ["image-alt"]
     assert scen["a11y_detected"] is True
-    assert "--tracing" in seen_cmds[0] and "off" in seen_cmds[0]
-    assert "--screenshot" in seen_cmds[0] and "off" in seen_cmds[0]
+    t_idx = seen_cmds[0].index("--tracing")
+    s_idx = seen_cmds[0].index("--screenshot")
+    assert seen_cmds[0][t_idx + 1] == "off"
+    assert seen_cmds[0][s_idx + 1] == "off"
 
 
 def test_benchmark_phase1_clears_stale_junit_handles_timeout_crash_and_scenario_isolation(
@@ -234,4 +236,134 @@ def test_benchmark_phase1_clears_stale_junit_handles_timeout_crash_and_scenario_
     assert by_id["baseline"]["agentic_status"] == "error"
     assert any("Fatal parse failure" in n for n in by_id["baseline"]["notes"])
     assert by_id["broken_anchor"]["agentic_status"] == "healthy"
+    assert payload["summary"]["false_positive_rate_agentic"] is None
+    assert payload["summary"]["agentic_errors"] == 1
     assert (tmp_path / "iso_bench" / "benchmark_results.json").is_file()
+
+
+def test_wave_a_benchmark_phase1_infra_errors_not_credited_as_detections(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from agentic_qa.benchmark.runner import _sanitize_fast_timeout_ms
+
+    # H5: invalid host QA_FAST_TIMEOUT_MS falls back cleanly to 3000ms
+    monkeypatch.setenv("QA_FAST_TIMEOUT_MS", "not-an-int")
+    assert _sanitize_fast_timeout_ms(3000) == 3000
+    monkeypatch.setenv("QA_FAST_TIMEOUT_MS", "0")
+    assert _sanitize_fast_timeout_ms(3000) == 500
+
+    # H5: Phase 1 timeout/crash (total==0) must NOT count as phase1_detected or combined_detected
+    with (
+        patch("agentic_qa.benchmark.runner.serve_fixtures", side_effect=lambda _d: nullcontext("http://127.0.0.1:9112")),
+        patch("agentic_qa.benchmark.runner.run_axe_scan", return_value=SimpleNamespace(violations=[])),
+        patch(
+            "agentic_qa.benchmark.runner._run_phase1_suite",
+            return_value=(0, 0, 1, [{"test_name": "phase1_crash", "message": "boom"}]),
+        ),
+        patch("agentic_qa.benchmark.runner.langfuse_configured", return_value=False),
+    ):
+        payload = run_benchmark(
+            fixtures_dir=Path("fixtures"),
+            output_dir=tmp_path / "crash_bench",
+            run_agentic=False,
+            scenario_filter=["baseline", "broken_anchor"],
+        )
+
+    by_id = {s["scenario_id"]: s for s in payload["scenarios"]}
+    assert by_id["broken_anchor"]["phase1_error"] is True
+    assert by_id["broken_anchor"]["phase1_detected"] is False
+    assert by_id["broken_anchor"]["combined_detected"] is False
+    assert payload["summary"]["phase1_errors"] == 2
+    assert payload["summary"]["detection_rate_phase1"] is None
+    assert payload["summary"]["false_positive_rate_phase1"] is None
+
+
+def test_wave_b_benchmark_healer_repo_path_axe_isolation_unknown_scenarios_and_cli(
+    tmp_path: Path,
+) -> None:
+    from contextlib import contextmanager, nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import pytest
+    from agentic_qa.benchmark.runner import main as bench_main
+
+    # M12: unknown scenario IDs rejected by run_benchmark and exit 2 in CLI main()
+    with pytest.raises(ValueError, match="Unknown benchmark scenario"):
+        run_benchmark(
+            fixtures_dir=Path("fixtures"),
+            output_dir=tmp_path / "bad_filter",
+            run_agentic=False,
+            scenario_filter=["broken_anchor", "typo_id"],
+        )
+    assert bench_main(["--skip-agentic", "--scenarios", "broken_anchor", "typo_id"]) == 2
+
+    # M11 & M12: selector_drift passes repo src_test directly to heal_test_file, cleans stale subdirs,
+    # and isolates axe-core and Langfuse scoring errors per scenario
+    out_dir = tmp_path / "drift_bench"
+    stale_healer = out_dir / "selector_drift_form_id" / "healer" / "stale.txt"
+    stale_healer.parent.mkdir(parents=True, exist_ok=True)
+    stale_healer.write_text("old", encoding="utf-8")
+
+    seen_heal_targets: list[Path] = []
+
+    def fake_heal(**kw):
+        seen_heal_targets.append(Path(kw["target_file"]))
+        return SimpleNamespace(
+            attempted=True,
+            healed=True,
+            verified_passing=True,
+            old_selector="#enquiry-form",
+            new_selector="#quote-enquiry-form",
+        )
+
+    class _FakeGraph:
+        def invoke(self, _state, **_kw):
+            return {
+                "triage": {"overall_status": "healthy", "should_open_issue": False, "findings": []},
+                "execution": {"passed": 2, "total": 2, "failures": []},
+            }
+
+    class _BadScorer:
+        def score_current_trace(self, **_kw):
+            raise RuntimeError("langfuse down")
+
+    @contextmanager
+    def _fake_lf_scope(_name, **_kw):
+        yield _BadScorer(), None
+
+    axe_calls = 0
+
+    def _flaky_axe(_url: str):
+        nonlocal axe_calls
+        axe_calls += 1
+        if axe_calls == 1:
+            return SimpleNamespace(violations=[])
+        raise RuntimeError("axe boom")
+
+    with (
+        patch("agentic_qa.benchmark.runner.serve_fixtures", side_effect=lambda _d: nullcontext("http://127.0.0.1:9113")),
+        patch("agentic_qa.benchmark.runner.run_axe_scan", side_effect=_flaky_axe),
+        patch("agentic_qa.benchmark.runner._run_phase1_suite", return_value=(16, 5, 11, [{"test_name": "t1", "message": "x"}])),
+        patch("agentic_qa.benchmark.runner.build_phase2a_graph", return_value=_FakeGraph()),
+        patch("agentic_qa.benchmark.runner.heal_test_file", side_effect=fake_heal),
+        patch("agentic_qa.benchmark.runner.langfuse_configured", return_value=True),
+        patch("agentic_qa.benchmark.runner.langfuse_trace_scope", side_effect=_fake_lf_scope),
+    ):
+        payload = run_benchmark(
+            fixtures_dir=Path("fixtures"),
+            output_dir=out_dir,
+            run_agentic=True,
+            scenario_filter=["selector_drift_form_id"],
+        )
+
+    assert not stale_healer.exists()
+    assert seen_heal_targets and seen_heal_targets[0].resolve() == Path("tests/test_enquiry_form.py").resolve()
+    scen = payload["scenarios"][0]
+    assert scen["heal_verified_passing"] is True
+    assert any("axe-core error" in n for n in scen["notes"])
+    assert any("Langfuse score error" in n for n in scen["notes"])
+    assert payload["summary"]["healing_accuracy"] == 1.0

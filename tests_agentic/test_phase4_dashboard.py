@@ -631,7 +631,7 @@ def test_dashboard_save_pdf_print_guard_and_server_security(tmp_path: Path) -> N
     sent: list[tuple[int, dict]] = []
     handler._send_json = lambda payload, status=200: sent.append((int(status), payload))
     handler._handle_run()
-    assert sent[-1][0] == 400 and "cross-origin" in sent[-1][1]["error"]
+    assert sent[-1][0] == 403 and "cross-origin" in sent[-1][1]["error"]
 
     payload_bytes = json.dumps({"csv_text": "case_id,name,phone,expected_error\nc1,Ram,9876543210,\n", "dataset_name": "synthetic.csv", "target": "fixtures"}).encode("utf-8")
     handler.headers = {
@@ -911,7 +911,7 @@ def test_wave1_server_security_headers_host_check_dotfiles_and_generation_params
         )
         cs_resp = conn.getresponse()
         cs_resp.read()
-        assert cs_resp.status == 400
+        assert cs_resp.status == 403
 
         # H2: Non-list generation_params.indic_languages rejected with 400 (does not brick Enquiry Lab)
         bad_gen = json.dumps(
@@ -1039,3 +1039,132 @@ def test_wave3_dashboard_corrupt_artifacts_infinity_502_row_cap_and_port_collisi
         port=0,
         lab_port=0,
     ) == 2
+
+
+def test_wave_b_corrupt_phase3_uploads_not_persisted_host_strict_ipv6_and_safe_href(
+    tmp_path: Path,
+) -> None:
+    import io
+    import threading
+    from agentic_qa import enquiry_cli
+    from agentic_qa.dashboard_server import (
+        MAX_INTERACTIVE_CSV_ROWS,
+        _DashboardRequestHandler,
+        _format_bind_url,
+        _safe_csv_filename,
+    )
+    from agentic_qa.enquiry_synthetic import ModelOutputError, _parse_generated_cases
+    from agentic_qa.enquiry_tests import ERR_INVALID_PHONE
+    from agentic_qa.utils import collect_agentic_failures, safe_href
+
+    # M6: corrupt Phase 3 summary/scenarios & non-dict findings do not crash rendering
+    artifacts_root = _write_sample_artifacts(tmp_path / "artifacts")
+    (artifacts_root / "phase3" / "benchmark_results.json").write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "total_tokens": "bad",
+                    "actual_free_tier_usd": "oops",
+                    "estimated_paid_equivalent_usd": None,
+                },
+                "scenarios": [
+                    "not-a-dict",
+                    {
+                        "scenario_id": "s1",
+                        "category": "bug",
+                        "new_a11y_violations": [123, "image-alt"],
+                        "total_tokens": "bad",
+                        "phase1_failures": ["not-a-dict"],
+                        "agentic_failures": ["not-a-dict"],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "dash_b"
+    html_path = dashboard.generate_dashboard(artifacts_root, out_dir, enquiry_lab_href="java\tscript:alert(1)")
+    html_txt = html_path.read_text(encoding="utf-8")
+    assert "image-alt" in html_txt
+    assert "javascript:alert" not in html_txt
+    assert 'href="enquiry_lab.html"' in html_txt
+    assert collect_agentic_failures({"failures": ["bad"]}, {"findings": ["bad"]}) == []
+
+    # L8: safe_href blocks control chars and protocol-relative URLs
+    assert safe_href("java\tscript:alert(1)") is None
+    assert safe_href("//evil.example/x") is None
+    assert safe_href("http://127.0.0.1:8010/") == "http://127.0.0.1:8010/"
+    assert safe_href("enquiry_lab.html") == "enquiry_lab.html"
+
+    # M7 & M8 & M10 & L6: invalid / oversized CSV leaves ZERO files in uploads/; strict Host -> 403;
+    # non-iterable indic_languages -> 400; UTF-8 byte cap for Indic filenames
+    indic_name = _safe_csv_filename("शारदा" * 30 + ".csv")
+    assert len(indic_name.encode("utf-8")) <= 125
+
+    handler = _DashboardRequestHandler.__new__(_DashboardRequestHandler)
+    handler.artifacts_dir = artifacts_root
+    handler.output_dir = out_dir
+    handler.fixtures_dir = Path("fixtures")
+    handler.phase1_junit = None
+    handler.run_lock = threading.Lock()
+    handler.render_lock = threading.Lock()
+    sent: list[tuple[int, dict]] = []
+    handler._send_json = lambda payload, status=200: sent.append((int(status), payload))
+
+    uploads_dir = artifacts_root / "enquiry_tests" / "uploads"
+    assert not uploads_dir.exists()
+    bad_csv_body = json.dumps({"csv_text": "bad_col\n1\n", "dataset_name": "bad.csv"}).encode("utf-8")
+    handler.headers = {"Content-Type": "application/json", "Content-Length": str(len(bad_csv_body))}
+    handler.rfile = io.BytesIO(bad_csv_body)
+    handler._handle_run()
+    assert sent[-1][0] == 400
+    assert not uploads_dir.exists() or list(uploads_dir.iterdir()) == []
+
+    big_csv = "case_id,name,phone,expected_error\n" + "".join(
+        f"c-{i},Ramesh Patil,9876543210,\n" for i in range(MAX_INTERACTIVE_CSV_ROWS + 1)
+    )
+    big_body = json.dumps({"csv_text": big_csv, "dataset_name": "big.csv"}).encode("utf-8")
+    handler.headers = {"Content-Type": "application/json", "Content-Length": str(len(big_body))}
+    handler.rfile = io.BytesIO(big_body)
+    handler._handle_run()
+    assert sent[-1][0] == 400
+    assert not uploads_dir.exists() or list(uploads_dir.iterdir()) == []
+
+    # M8: userinfo, invalid port, Origin without Host, bad Host on unknown POST -> 403
+    for bad_headers in (
+        {"Host": "evil.com@127.0.0.1:8000"},
+        {"Host": "127.0.0.1:abc"},
+        {"Origin": "http://127.0.0.1:9999"},
+    ):
+        handler.headers = bad_headers
+        handler._handle_prompt()
+        assert sent[-1][0] == 403, f"Expected 403 for {bad_headers}, got {sent[-1]}"
+
+    handler.path = "/api/does-not-exist"
+    handler.headers = {"Host": "evil.example:8000"}
+    handler.do_POST()
+    assert sent[-1][0] == 403
+
+    # M10: non-iterable indic_languages -> 400 (not 500); non-dict LLM cases -> ModelOutputError
+    non_iter = json.dumps({"indic_languages": 123}).encode("utf-8")
+    handler.headers = {"Content-Type": "application/json", "Content-Length": str(len(non_iter))}
+    handler.rfile = io.BytesIO(non_iter)
+    handler._handle_prompt()
+    assert sent[-1][0] == 400
+
+    import pytest
+    with pytest.raises(ModelOutputError):
+        _parse_generated_cases('{"cases": ["not-a-dict"]}', row_count=5)
+
+    # L7: integer 0 phone preserved as "0" (ERR_INVALID_PHONE, not ERR_MISSING_PHONE)
+    parsed_zero = _parse_generated_cases(
+        json.dumps({"cases": [{"case_id": "z1", "name": "Ramesh Patil", "phone": 0, "expected_error": ERR_INVALID_PHONE}]}),
+        row_count=5,
+    )
+    assert parsed_zero[0].phone == "0"
+    assert parsed_zero[0].expected_error == ERR_INVALID_PHONE
+
+    # M9 & L8: IPv6 URL formatting & malformed bracketed URL in enquiry_cli exits 2
+    assert _format_bind_url("::1", 8000) == "http://[::1]:8000/"
+    assert _format_bind_url("127.0.0.1", 8010) == "http://127.0.0.1:8010/"
+    assert enquiry_cli.main(["run", "--dataset", "x.csv", "--base-url", "http://[::1", "--allow-live-readonly"]) == 2

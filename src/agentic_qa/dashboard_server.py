@@ -18,9 +18,26 @@ import uuid
 from agentic_qa import dashboard
 from agentic_qa.enquiry_creation import cases_to_csv_text, starter_template_cases
 from agentic_qa.enquiry_dashboard import generate_enquiry_lab
-from agentic_qa.enquiry_tests import load_enquiry_csv, load_enquiry_history, run_enquiry_csv
-from agentic_qa.server import _QuietThreadingHTTPServer, serve_fixtures
-from agentic_qa.utils import IST, LIVE_SITE_URL, atomic_write_text
+from agentic_qa.enquiry_tests import load_enquiry_csv_text, load_enquiry_history, run_enquiry_csv
+from agentic_qa.server import _QuietThreadingHTTPServer, create_quiet_http_server, serve_fixtures
+from agentic_qa.utils import IST, LIVE_SITE_URL, atomic_write_text, read_json_if_exists
+
+
+class _ForbiddenError(Exception):
+    """Raised when a request fails Host/Origin/Sec-Fetch-Site validation."""
+
+
+def _format_bind_url(host: str, port: int) -> str:
+    clean = host.strip().strip("[]") or "127.0.0.1"
+    display = f"[{clean}]" if ":" in clean else clean
+    return f"http://{display}:{port}/"
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def _starter_template_csv_text() -> str:
@@ -35,7 +52,7 @@ def _safe_csv_filename(raw_name: str | None) -> str:
     if not candidate or candidate in {".", ".."}:
         return "uploaded.csv"
     stem = candidate[:-4] if candidate.lower().endswith(".csv") else candidate
-    stem = stem[:120].strip(". ") or "uploaded"
+    stem = _truncate_utf8_bytes(stem, 120).strip(". ") or "uploaded"
     return f"{stem}.csv"
 
 
@@ -167,13 +184,26 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         return getattr(self, "allowed_hosts", _LOOPBACK_HOSTS)
 
     def _verify_host_header(self) -> None:
-        req_host = (self.headers.get("Host") or "").strip()
+        get_all = getattr(self.headers, "get_all", None)
+        if callable(get_all):
+            host_vals = get_all("Host") or []
+            if len(host_vals) > 1:
+                raise _ForbiddenError("Rejected request with duplicate Host headers.")
+            req_host = (host_vals[0] if host_vals else "").strip()
+        else:
+            req_host = (self.headers.get("Host") or "").strip()
         if not req_host:
             return
-        parsed = urlparse(f"http://{req_host}")
-        hostname = (parsed.hostname or "").lower()
+        if any(ch in req_host for ch in ("@", "/", "?", "#", " ", "\t", "\r", "\n")):
+            raise _ForbiddenError(f"Rejected request with malformed Host header {req_host!r}.")
+        try:
+            parsed = urlparse(f"http://{req_host}")
+            _ = parsed.port  # Validates numeric port range (0..65535) if present.
+            hostname = (parsed.hostname or "").lower()
+        except ValueError as exc:
+            raise _ForbiddenError(f"Rejected request with invalid Host header {req_host!r}.") from exc
         if not hostname or hostname not in self._allowed_host_set():
-            raise ValueError(f"Rejected request with disallowed Host header {req_host!r}.")
+            raise _ForbiddenError(f"Rejected request with disallowed Host header {req_host!r}.")
 
     def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
         body = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
@@ -200,19 +230,26 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         self._verify_host_header()
         sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if sec_fetch_site == "cross-site":
-            raise ValueError("Rejected cross-site request.")
+            raise _ForbiddenError("Rejected cross-site request.")
         origin = (self.headers.get("Origin") or "").strip()
         if not origin:
             return
-        parsed = urlparse(origin)
-        if parsed.scheme.lower() not in {"http", "https"}:
-            raise ValueError(f"Rejected origin with disallowed scheme {origin!r}.")
-        host = (parsed.hostname or "").lower()
+        try:
+            parsed = urlparse(origin)
+            _ = parsed.port
+            scheme = parsed.scheme.lower()
+            host = (parsed.hostname or "").lower()
+        except ValueError as exc:
+            raise _ForbiddenError(f"Rejected malformed Origin header {origin!r}.") from exc
+        if scheme not in {"http", "https"}:
+            raise _ForbiddenError(f"Rejected origin with disallowed scheme {origin!r}.")
         if host not in self._allowed_host_set():
-            raise ValueError(f"Rejected cross-origin request from {origin!r}.")
+            raise _ForbiddenError(f"Rejected cross-origin request from {origin!r}.")
         req_host = (self.headers.get("Host") or "").strip()
-        if req_host and parsed.netloc and parsed.netloc.lower() != req_host.lower():
-            raise ValueError(f"Origin {origin!r} does not match Host {req_host!r}.")
+        if not req_host:
+            raise _ForbiddenError("Rejected request with Origin header but missing Host header.")
+        if parsed.netloc and parsed.netloc.lower() != req_host.lower():
+            raise _ForbiddenError(f"Origin {origin!r} does not match Host {req_host!r}.")
 
     def _read_json_body(self) -> dict[str, Any]:
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -419,6 +456,8 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         fp_cache: dict[str, Any] | None = getattr(self, "fingerprint_cache", None)
         with lock_ctx:
             if getattr(self, "ensure_main_dashboard", True):
+                fp_main = self._artifact_fingerprint(True) if fp_cache is not None else None
+                fp_lab = self._artifact_fingerprint(False) if fp_cache is not None else None
                 dashboard.generate_dashboard(
                     artifacts_dir=self.artifacts_dir,
                     output_dir=self.output_dir,
@@ -427,16 +466,17 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
                     enquiry_lab_href=self._resolved_enquiry_lab_href(),
                 )
                 if fp_cache is not None:
-                    fp_cache["main"] = self._artifact_fingerprint(True)
-                    fp_cache["lab"] = self._artifact_fingerprint(False)
+                    fp_cache["main"] = fp_main
+                    fp_cache["lab"] = fp_lab
                 return
+            fp_lab = self._artifact_fingerprint(False) if fp_cache is not None else None
             generate_enquiry_lab(
                 artifacts_dir=self.artifacts_dir,
                 output_path=self.output_dir / "enquiry_lab.html",
                 main_dashboard_href=self._resolved_main_dashboard_href(),
             )
             if fp_cache is not None:
-                fp_cache["lab"] = self._artifact_fingerprint(False)
+                fp_cache["lab"] = fp_lab
 
     def do_HEAD(self) -> None:  # noqa: N802
         self._handle_get_or_head(head_only=True)
@@ -448,7 +488,7 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         self._head_only = head_only
         try:
             self._verify_host_header()
-        except ValueError as exc:
+        except (_ForbiddenError, ValueError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.FORBIDDEN)
             return
 
@@ -484,14 +524,8 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/enquiry/results":
             results_path = self.artifacts_dir / "enquiry_tests" / "results.json"
-            if results_path.is_file():
-                try:
-                    payload = json.loads(results_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    payload = {"results": []}
-                self._send_json(payload)
-            else:
-                self._send_json({"results": []})
+            payload = read_json_if_exists(results_path) or {"results": []}
+            self._send_json(payload)
             return
 
         if path == "/api/enquiry/results.csv":
@@ -557,6 +591,12 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         self._serve_static_file(path)
 
     def do_POST(self) -> None:  # noqa: N802
+        self._head_only = False
+        try:
+            self._verify_host_header()
+        except (_ForbiddenError, ValueError) as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            return
         path = urlparse(self.path).path
         if path == "/api/enquiry/prompt":
             self._handle_prompt()
@@ -572,10 +612,23 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
             status=HTTPStatus.NOT_FOUND,
         )
 
+    def _validate_synthetic_bounds(self, body: dict[str, Any]) -> None:
+        for list_key in ("indic_languages", "edge_cases"):
+            val = body.get(list_key)
+            if isinstance(val, list):
+                if len(val) > 50 or any(not isinstance(item, str) or len(item) > 100 for item in val):
+                    raise ValueError(f"{list_key} must be a list of strings (max 50 items, 100 chars each).")
+            elif isinstance(val, str) and len(val) > 2000:
+                raise ValueError(f"{list_key} exceeds maximum length.")
+        raw_model = body.get("model")
+        if raw_model is not None and (not isinstance(raw_model, str) or len(raw_model) > 200):
+            raise ValueError("model must be a string (max 200 chars).")
+
     def _handle_prompt(self) -> None:
         try:
             self._verify_same_origin()
             body = self._read_json_body()
+            self._validate_synthetic_bounds(body)
             from agentic_qa.enquiry_synthetic import build_synthetic_prompt
 
             prompt = build_synthetic_prompt(
@@ -585,6 +638,8 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
                 extra_instructions=str(body.get("extra_instructions") or ""),
             )
             self._send_json({"ok": True, "prompt": prompt})
+        except _ForbiddenError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.FORBIDDEN)
         except ValueError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
         except Exception as exc:
@@ -601,10 +656,9 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         try:
             self._verify_same_origin()
             body = self._read_json_body()
+            self._validate_synthetic_bounds(body)
 
             raw_model = body.get("model")
-            if raw_model is not None and not isinstance(raw_model, str):
-                raise ValueError("model must be a string.")
             resolved_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
 
             temp_val = body.get("temperature")
@@ -650,6 +704,8 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
                     "history": load_enquiry_history(enquiry_dir),
                 }
             )
+        except _ForbiddenError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.FORBIDDEN)
         except ValueError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
         except ModelOutputError as exc:
@@ -674,16 +730,18 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
 
             gen_params = _validate_generation_params(body.get("generation_params"))
 
+            # Validate CSV structure and enforce interactive row cap BEFORE persisting to disk.
+            parsed_cases = load_enquiry_csv_text(csv_text, source_name=base_filename)
+            if len(parsed_cases) > MAX_INTERACTIVE_CSV_ROWS:
+                raise ValueError(
+                    f"CSV dataset has {len(parsed_cases)} rows; interactive runs are capped at "
+                    f"{MAX_INTERACTIVE_CSV_ROWS} rows (use `agentic-enquiry-test run` CLI for larger files)."
+                )
+
             with self.run_lock:
                 uploads_dir.mkdir(parents=True, exist_ok=True)
                 dataset_path = _unique_csv_path(uploads_dir, base_filename, content=csv_text)
                 atomic_write_text(dataset_path, csv_text)
-                parsed_cases = load_enquiry_csv(dataset_path)
-                if len(parsed_cases) > MAX_INTERACTIVE_CSV_ROWS:
-                    raise ValueError(
-                        f"CSV dataset has {len(parsed_cases)} rows; interactive runs are capped at "
-                        f"{MAX_INTERACTIVE_CSV_ROWS} rows (use `agentic-enquiry-test run` CLI for larger files)."
-                    )
                 run_params: dict[str, Any] = {
                     "target_mode": target,
                     "dataset": f"uploads/{dataset_path.name}",
@@ -710,6 +768,8 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
                     "history": load_enquiry_history(enquiry_dir),
                 }
             )
+        except _ForbiddenError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.FORBIDDEN)
         except ValueError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
         except Exception as exc:
@@ -773,7 +833,7 @@ def create_dashboard_server(
         main_dashboard_href=main_dashboard_href,
         fingerprint_cache=fingerprint_cache,
     )
-    return _QuietThreadingHTTPServer((host, port), handler)
+    return create_quiet_http_server(host, port, handler)
 
 
 def create_enquiry_lab_server(
@@ -826,7 +886,7 @@ def serve_enquiry_lab(
         print(f"Could not start Enquiry Lab server on {host}:{port}: {exc}", file=sys.stderr)
         return 1
     bound_port = server.server_address[1]
-    print(f"Serving Enquiry Lab dashboard on http://{host}:{bound_port}/", flush=True)
+    print(f"Serving Enquiry Lab dashboard on {_format_bind_url(host, bound_port)}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -861,7 +921,7 @@ def serve_dashboard(
         print(f"Could not start QA dashboard server on {host}:{port}: {exc}", file=sys.stderr)
         return 1
     bound_port = server.server_address[1]
-    print(f"Serving interactive QA dashboard on http://{host}:{bound_port}/", flush=True)
+    print(f"Serving interactive QA dashboard on {_format_bind_url(host, bound_port)}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -937,9 +997,8 @@ def serve_dashboards(
 
     main_port = main_server.server_address[1]
     bound_lab_port = lab_server.server_address[1]
-    display_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    main_url = f"http://{display_host}:{main_port}/"
-    lab_url = f"http://{display_host}:{bound_lab_port}/"
+    main_url = _format_bind_url(host, main_port)
+    lab_url = _format_bind_url(host, bound_lab_port)
 
     if isinstance(main_server.RequestHandlerClass, partial):
         main_server.RequestHandlerClass.keywords["enquiry_lab_href"] = lab_url

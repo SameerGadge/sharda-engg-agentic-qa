@@ -122,8 +122,14 @@ def main(argv: list[str] | None = None) -> int:
         resolved_target = "live" if args.live else (args.target or "fixtures")
 
         if args.base_url:
-            parsed_base = urlparse(args.base_url)
-            if parsed_base.scheme.lower() not in {"http", "https"} or not parsed_base.hostname:
+            try:
+                parsed_base = urlparse(args.base_url)
+                base_scheme = parsed_base.scheme.lower()
+                base_host = parsed_base.hostname
+            except ValueError:
+                base_scheme = ""
+                base_host = None
+            if base_scheme not in {"http", "https"} or not base_host:
                 print(
                     f"Invalid --base-url {args.base_url!r}: must be an http:// or https:// URL with a hostname.",
                     file=sys.stderr,

@@ -239,3 +239,18 @@ def test_build_pipeline_stages_forwards_custom_fixtures_to_phase1() -> None:
     assert "--fixtures-dir" in stages[0].command
     idx = stages[0].command.index("--fixtures-dir")
     assert stages[0].command[idx + 1] == "/custom/site_mirror"
+
+
+def test_pipeline_main_propagates_serve_dashboards_nonzero_exit(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    with (
+        patch.object(
+            pipeline,
+            "run_pipeline",
+            return_value=[pipeline.StageResult(name="Phase 1", command=["echo"], returncode=0, duration_seconds=0.1)],
+        ),
+        patch("agentic_qa.dashboard_server.serve_dashboards", return_value=2),
+    ):
+        rc = pipeline.main(["--artifacts-dir", str(tmp_path / "art"), "--skip-agentic", "--skip-benchmark"])
+    assert rc == 2

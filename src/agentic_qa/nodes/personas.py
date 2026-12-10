@@ -53,6 +53,7 @@ def _run_persona_in_browser(browser: Any, base_url: str, cfg: dict) -> dict:
     try:
         page = context.new_page()
         page.set_default_timeout(PERSONA_STEP_TIMEOUT_MS)
+        page.set_default_navigation_timeout(max(PERSONA_STEP_TIMEOUT_MS, 20000))
         page.add_init_script(
             """
             window.__openedWindows = [];

@@ -22,7 +22,11 @@ from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import HealProposal, HealResult, QAState
 from agentic_qa.nodes.executor import run_sandboxed_pytest
 from agentic_qa.nodes.writer import _strip_code_fences
-from agentic_qa.utils import atomic_write_text, find_unsafe_python_issues
+from agentic_qa.utils import (
+    ALLOWED_GENERATED_IMPORTS,
+    atomic_write_text,
+    find_unsafe_python_issues,
+)
 
 
 HEALER_SYSTEM_PROMPT = """You are a senior QA Healer fixing selector drift in a failing pytest-playwright test file.
@@ -168,14 +172,24 @@ def _replace_selector_in_strings(code: str, old_selector: str, new_selector: str
         ):
             safe_new = new_selector.replace("{", "{{").replace("}", "}}")
             quote, is_raw = fstring_quote_stack[-1] if fstring_quote_stack else ("", False)
-            if quote and quote in safe_new:
-                if is_raw:
-                    # Escaping quotes inside raw f-strings injects a literal backslash; skip safely.
+            if is_raw:
+                if (quote and quote in safe_new) or (
+                    len(quote) == 3 and safe_new.endswith(quote[0])
+                ):
                     continue
-                if len(quote) == 1:
-                    safe_new = safe_new.replace(quote, f"\\{quote}")
-                else:
-                    safe_new = safe_new.replace(quote, f"\\{quote[0]}" + quote[1:])
+            else:
+                safe_new = (
+                    safe_new.replace("\\", "\\\\")
+                    .replace("\n", "\\n")
+                    .replace("\r", "\\r")
+                )
+                if quote:
+                    if len(quote) == 1:
+                        safe_new = safe_new.replace(quote, f"\\{quote}")
+                    else:
+                        safe_new = safe_new.replace(quote, f"\\{quote[0]}" + quote[1:])
+                        if safe_new.endswith(quote[0]):
+                            safe_new = safe_new[:-1] + f"\\{quote[0]}"
             edits.append((tok, tok.string.replace(old_selector, safe_new)))
 
     if not edits:
@@ -200,7 +214,12 @@ def _replace_selector_in_strings(code: str, old_selector: str, new_selector: str
         parts.append(repl)
         cursor = end
     parts.append(code[cursor:])
-    return "".join(parts), len(edits)
+    candidate = "".join(parts)
+    try:
+        ast.parse(candidate)
+    except SyntaxError:
+        return code, 0
+    return candidate, len(edits)
 
 
 def _collect_imported_modules(tree: ast.AST) -> frozenset[str]:
@@ -253,15 +272,33 @@ def _count_skip_markers(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
 
 def _count_module_pytestmark_skips(tree: ast.Module) -> int:
     count = 0
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "pytestmark" for t in stmt.targets
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets
         ):
-            for sub in ast.walk(stmt.value):
+            for sub in ast.walk(node.value):
                 if isinstance(sub, ast.Attribute) and sub.attr in _SKIP_DECORATOR_NAMES:
                     count += 1
                 elif isinstance(sub, ast.Name) and sub.id in _SKIP_DECORATOR_NAMES:
                     count += 1
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "pytestmark"
+            and node.value is not None
+        ):
+            for sub in ast.walk(node.value):
+                if isinstance(sub, ast.Attribute) and sub.attr in _SKIP_DECORATOR_NAMES:
+                    count += 1
+                elif isinstance(sub, ast.Name) and sub.id in _SKIP_DECORATOR_NAMES:
+                    count += 1
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            for dec in node.decorator_list:
+                for sub in ast.walk(dec):
+                    if isinstance(sub, ast.Attribute) and sub.attr in _SKIP_DECORATOR_NAMES:
+                        count += 1
+                    elif isinstance(sub, ast.Name) and sub.id in _SKIP_DECORATOR_NAMES:
+                        count += 1
     return count
 
 
@@ -293,6 +330,9 @@ def _validate_healed_code_integrity(original_code: str, candidate_code: str) -> 
     issues: list[str] = []
 
     orig_imports = _collect_imported_modules(orig_tree) if orig_tree is not None else frozenset()
+    # Only pass non-generated/project modules as extra_allowed_imports so ALLOWED_STDLIB_IMPORT_SYMBOLS
+    # remains strictly enforced for stdlib/pytest/playwright modules.
+    extra_allowed = orig_imports - ALLOWED_GENERATED_IMPORTS
 
     def _strip_lineno(msg: str) -> str:
         return re.sub(r"^Line \d+: ", "", msg)
@@ -300,13 +340,13 @@ def _validate_healed_code_integrity(original_code: str, candidate_code: str) -> 
     orig_unsafe = (
         Counter(
             _strip_lineno(msg)
-            for msg in find_unsafe_python_issues(original_code, extra_allowed_imports=orig_imports)
+            for msg in find_unsafe_python_issues(original_code, extra_allowed_imports=extra_allowed)
         )
         if orig_tree is not None
         else Counter()
     )
     cand_unsafe_counts: Counter[str] = Counter()
-    for item in find_unsafe_python_issues(candidate_code, extra_allowed_imports=orig_imports):
+    for item in find_unsafe_python_issues(candidate_code, extra_allowed_imports=extra_allowed):
         key = _strip_lineno(item)
         cand_unsafe_counts[key] += 1
         if cand_unsafe_counts[key] > orig_unsafe[key]:
@@ -644,7 +684,7 @@ def heal_test_file(
         and after_exec.skipped == 0
     )
 
-    git_root = _git_repo_root()
+    git_root = _git_repo_root(start_dir=target_file.resolve().parent)
     rel_target = _repo_relative_path(target_file, repo_root=git_root)
     patch_text = _build_git_unified_diff(original_code, candidate_code, rel_target=rel_target)
     patch_path = healer_dir / "heal.patch"

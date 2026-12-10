@@ -442,3 +442,54 @@ def test_wave3_a11y_and_visual_reviewer_nodes(tmp_path: Path) -> None:
     ):
         with pytest.raises(RuntimeError, match="no structured VisualReviewReport"):
             visual_reviewer_node({"base_url": "http://127.0.0.1:8000", "output_dir": str(tmp_path / "vis2")})
+
+
+def test_wave_a_healer_blocks_stdlib_reexport_and_coding_cookie() -> None:
+    from agentic_qa.nodes.healer import _validate_healed_code_integrity
+
+    # H1: original file legitimately imports typing & urllib.parse; healer must still block `from typing import sys`
+    orig = (
+        "from typing import TYPE_CHECKING\n"
+        "from urllib.parse import urlparse\n"
+        "def test_ok(page, base_url):\n"
+        "    assert urlparse(base_url).scheme in {'http', 'https'}\n"
+    )
+    bad_reexport = "from typing import sys\n" + orig
+    issues = _validate_healed_code_integrity(orig, bad_reexport)
+    assert any("Unsafe change rejected" in msg for msg in issues)
+
+    # C1: healer rejects PEP 263 coding cookie added to candidate
+    bad_cookie = "# coding: raw_unicode_escape\n" + orig
+    cookie_issues = _validate_healed_code_integrity(orig, bad_cookie)
+    assert any("PEP 263" in msg for msg in cookie_issues)
+
+    # All real Phase 1 test files remain valid against themselves
+    for test_path in sorted(Path("tests").glob("test_*.py")):
+        src = test_path.read_text(encoding="utf-8")
+        assert _validate_healed_code_integrity(src, src) == [], f"Unexpected issue in {test_path}"
+
+
+def test_wave_b_healer_class_annassign_pytestmark_and_fstring_escape() -> None:
+    import ast
+    from agentic_qa.nodes.healer import _replace_selector_in_strings, _validate_healed_code_integrity
+
+    orig_cls = (
+        "import pytest\n"
+        "class TestEnquiry:\n"
+        "    def test_one(self):\n"
+        "        assert 1 + 1 == 2\n"
+    )
+    # M5: class decorator, class-body pytestmark, and annotated pytestmark skips all rejected
+    for cand in (
+        "import pytest\n@pytest.mark.skip(reason='bypass')\nclass TestEnquiry:\n    def test_one(self):\n        assert 1 + 1 == 2\n",
+        "import pytest\nclass TestEnquiry:\n    pytestmark = pytest.mark.skip(reason='bypass')\n    def test_one(self):\n        assert 1 + 1 == 2\n",
+        "from typing import Any\nimport pytest\npytestmark: Any = pytest.mark.xfail(reason='bypass')\nclass TestEnquiry:\n    def test_one(self):\n        assert 1 + 1 == 2\n",
+    ):
+        issues = _validate_healed_code_integrity(orig_cls, cand)
+        assert any("pytestmark" in msg for msg in issues), f"Expected skip rejection for:\n{cand}"
+
+    # L2: triple-quoted f-string trailing quote must remain valid Python
+    fstr_src = 'val = "x"\ns = f"""hello {val} #old"""\n'
+    replaced, count = _replace_selector_in_strings(fstr_src, "#old", '#new"')
+    assert count == 1
+    ast.parse(replaced)

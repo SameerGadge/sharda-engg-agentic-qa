@@ -25,7 +25,7 @@ jobs:
   # Job 1: Runs Explorer -> Planner -> Writer -> Executor -> Triager -> Reporter
   # Strictly read-only GITHUB_TOKEN: never run LLM-generated code with write permissions.
   agentic-generate-and-run:
-    name: Agentic QA (Sandboxed against fixtures/)
+    name: Agentic QA (Sandboxed)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true
@@ -42,6 +42,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install package with agentic dependencies
         run: |
@@ -102,7 +103,7 @@ jobs:
   report-advisory-issue:
     name: Publish Advisory GitHub Issue (if recommended)
     needs: agentic-generate-and-run
-    if: always() && needs.agentic-generate-and-run.outputs.has_summary == 'true'
+    if: ${{ !cancelled() && needs.agentic-generate-and-run.outputs.has_summary == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

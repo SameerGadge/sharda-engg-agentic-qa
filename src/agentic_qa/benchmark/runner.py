@@ -12,21 +12,70 @@ import tempfile
 import time
 from typing import Any
 
-from langchain_core.callbacks import UsageMetadataCallbackHandler
-
 from agentic_qa.benchmark.mutations import (
     BENCHMARK_SCENARIOS,
     prepare_mutated_site,
 )
-from agentic_qa.graph import build_phase2a_graph
-from agentic_qa.llm import ROTATION_MODELS
-from agentic_qa.model_rotation import is_failover_error
-from agentic_qa.nodes.a11y import run_axe_scan
-from agentic_qa.nodes.executor import _run_pytest_subprocess, build_sandboxed_env
-from agentic_qa.nodes.healer import heal_test_file
-from agentic_qa.observability import langfuse_configured, langfuse_trace_scope, summarize_usage
+from agentic_qa.model_rotation import ROTATION_MODELS, is_failover_error, resolve_model_pool
 from agentic_qa.server import serve_fixtures
 from agentic_qa.utils import atomic_write_text, collect_agentic_failures, parse_junit_xml_records
+
+
+def _run_pytest_subprocess(*args: Any, **kwargs: Any):
+    from agentic_qa.nodes.executor import _run_pytest_subprocess as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def build_sandboxed_env(*args: Any, **kwargs: Any) -> dict[str, str]:
+    from agentic_qa.nodes.executor import build_sandboxed_env as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def build_phase2a_graph():
+    from agentic_qa.graph import build_phase2a_graph as _fn
+
+    return _fn()
+
+
+def run_axe_scan(*args: Any, **kwargs: Any):
+    from agentic_qa.nodes.a11y import run_axe_scan as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def heal_test_file(*args: Any, **kwargs: Any):
+    from agentic_qa.nodes.healer import heal_test_file as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def langfuse_configured() -> bool:
+    from agentic_qa.observability import langfuse_configured as _fn
+
+    return _fn()
+
+
+def langfuse_trace_scope(*args: Any, **kwargs: Any):
+    from agentic_qa.observability import langfuse_trace_scope as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def summarize_usage(*args: Any, **kwargs: Any):
+    from agentic_qa.observability import summarize_usage as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def _create_usage_callback() -> Any:
+    try:
+        from langchain_core.callbacks import UsageMetadataCallbackHandler
+
+        return UsageMetadataCallbackHandler()
+    except ImportError:
+        return None
 
 
 def _resolve_repo_root() -> Path:
@@ -35,6 +84,18 @@ def _resolve_repo_root() -> Path:
     if (pkg_repo / "tests").is_dir():
         return pkg_repo
     return Path.cwd()
+
+
+_PHASE1_INFRA_ERRORS = frozenset({"phase1_timeout", "phase1_crash", "junit_parse_error"})
+
+
+def _sanitize_fast_timeout_ms(default: int = 3000) -> int:
+    raw = os.environ.get("QA_FAST_TIMEOUT_MS", str(default))
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(500, parsed)
 
 
 @dataclass
@@ -50,6 +111,7 @@ class ScenarioResult:
     a11y_violations: list[str]
     new_a11y_violations: list[str]
     a11y_detected: bool
+    phase1_error: bool = False
     phase1_failures: list[dict[str, str]] = field(default_factory=list)
     agentic_failures: list[dict[str, Any]] = field(default_factory=list)
     agentic_ran: bool = False
@@ -96,7 +158,7 @@ def _run_phase1_suite(
         "off",
     ]
     env = build_sandboxed_env()
-    env.setdefault("QA_FAST_TIMEOUT_MS", "3000")
+    env["QA_FAST_TIMEOUT_MS"] = str(_sanitize_fast_timeout_ms(3000))
     try:
         returncode, raw_stdout, raw_stderr = _run_pytest_subprocess(
             cmd,
@@ -131,10 +193,15 @@ def _run_phase1_suite(
 
 def _compute_summary(results: list[ScenarioResult], total_latency: float, lf_enabled: bool) -> dict[str, Any]:
     bugs = [r for r in results if r.category == "bug"]
+    valid_p1_bugs = [r for r in bugs if not r.phase1_error]
     baselines = [r for r in results if r.category == "baseline"]
-    agentic_baselines = [r for r in baselines if r.agentic_ran]
+    valid_p1_baselines = [r for r in baselines if not r.phase1_error]
+    agentic_baselines = [r for r in baselines if r.agentic_ran and r.agentic_status != "error"]
+    agentic_bugs = [r for r in bugs if r.agentic_ran and r.agentic_status != "error"]
     drifts = [r for r in results if r.category == "selector_drift"]
     evaluated_drifts = [r for r in drifts if r.agentic_ran or r.heal_attempted]
+    phase1_errors = sum(1 for r in results if r.phase1_error)
+    agentic_errors = sum(1 for r in results if r.agentic_ran and r.agentic_status == "error")
 
     def _rate(num: int, den: int) -> float | None:
         return round(num / den, 4) if den > 0 else None
@@ -144,17 +211,32 @@ def _compute_summary(results: list[ScenarioResult], total_latency: float, lf_ena
     total_tok = sum(r.total_tokens for r in results)
     total_est_usd = round(sum(r.estimated_paid_equivalent_usd for r in results), 6)
 
+    # Combined detection excludes bugs where every enabled detector errored out.
+    evaluable_combined_bugs = [
+        r for r in bugs if (not r.phase1_error) or (r.agentic_ran and r.agentic_status != "error") or r.a11y_detected
+    ]
+    agentic_and_a11y_pool = agentic_bugs if any(r.agentic_ran for r in bugs) else bugs
+
     return {
         "scenarios_total": len(results),
         "bugs_total": len(bugs),
         "drifts_total": len(drifts),
-        "detection_rate_combined": _rate(sum(1 for r in bugs if r.combined_detected), len(bugs)),
-        "detection_rate_phase1": _rate(sum(1 for r in bugs if r.phase1_detected), len(bugs)),
+        "phase1_errors": phase1_errors,
+        "agentic_errors": agentic_errors,
+        "detection_rate_combined": _rate(
+            sum(1 for r in evaluable_combined_bugs if r.combined_detected),
+            len(evaluable_combined_bugs),
+        ),
+        "detection_rate_phase1": _rate(
+            sum(1 for r in valid_p1_bugs if r.phase1_detected), len(valid_p1_bugs)
+        ),
+        "detection_rate_a11y": _rate(sum(1 for r in bugs if r.a11y_detected), len(bugs)),
         "detection_rate_agentic_and_a11y": _rate(
-            sum(1 for r in bugs if r.a11y_detected or r.agentic_detected), len(bugs)
+            sum(1 for r in agentic_and_a11y_pool if r.a11y_detected or r.agentic_detected),
+            len(agentic_and_a11y_pool),
         ),
         "false_positive_rate_phase1": _rate(
-            sum(1 for r in baselines if r.phase1_detected), len(baselines)
+            sum(1 for r in valid_p1_baselines if r.phase1_detected), len(valid_p1_baselines)
         ),
         "false_positive_rate_agentic": _rate(
             sum(1 for r in agentic_baselines if r.agentic_detected), len(agentic_baselines)
@@ -233,6 +315,14 @@ def run_benchmark(
             fixtures_dir = repo_fixtures
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    if scenario_filter:
+        valid_ids = {s.id for s in BENCHMARK_SCENARIOS}
+        unknown_ids = sorted(set(scenario_filter) - valid_ids)
+        if unknown_ids:
+            raise ValueError(
+                f"Unknown benchmark scenario ID(s): {', '.join(unknown_ids)}. "
+                f"Valid IDs: {', '.join(s.id for s in BENCHMARK_SCENARIOS)}"
+            )
     scenarios = [
         s for s in BENCHMARK_SCENARIOS if not scenario_filter or s.id in scenario_filter
     ]
@@ -250,6 +340,7 @@ def run_benchmark(
 
     compiled_graph = build_phase2a_graph() if run_agentic else None
     lf_enabled = langfuse_configured()
+    resolved_models_label = ",".join(resolve_model_pool(model_name))
     bench_t0 = time.monotonic()
 
     with tempfile.TemporaryDirectory(prefix="sharda_bench_") as tmp_root:
@@ -260,38 +351,54 @@ def run_benchmark(
             scen_t0 = time.monotonic()
             scen_out = output_dir / scenario.id
             scen_out.mkdir(parents=True, exist_ok=True)
+            # Clear stale subdirectories from previous runs so artifacts reflect only the current run.
+            for stale_sub in ("phase2a", "healer"):
+                shutil.rmtree(scen_out / stale_sub, ignore_errors=True)
 
             site_dir = prepare_mutated_site(
                 fixtures_dir, tmp_root_path / scenario.id / "site", scenario
             )
-            usage_cb = UsageMetadataCallbackHandler()
+            usage_cb = _create_usage_callback()
 
             with serve_fixtures(site_dir) as base_url:
                 with langfuse_trace_scope(
                     f"phase3-{scenario.id}",
-                    metadata={"category": scenario.category, "model": model_name or ",".join(ROTATION_MODELS)},
+                    metadata={"category": scenario.category, "model": resolved_models_label},
                 ) as (lf_client, lf_cb):
-                    callbacks: list[Any] = [usage_cb]
+                    callbacks: list[Any] = []
+                    if usage_cb is not None:
+                        callbacks.append(usage_cb)
                     if lf_cb is not None:
                         callbacks.append(lf_cb)
 
                     # 1. Phase 1 deterministic suite
+                    notes: list[str] = []
                     p1_total, p1_passed, p1_failed, p1_failures = _run_phase1_suite(
                         base_url,
                         scen_out / "phase1_junit.xml",
                         scen_out / "phase1_pw",
                     )
-                    p1_detected = p1_failed > 0
+                    p1_error = (p1_total == 0 and p1_failed > 0) or any(
+                        str(f.get("test_name") or "") in _PHASE1_INFRA_ERRORS for f in p1_failures
+                    )
+                    p1_detected = (not p1_error) and (p1_failed > 0)
+                    if p1_error:
+                        err_summary = p1_failures[0].get("test_name", "phase1_error") if p1_failures else "phase1_error"
+                        notes.append(f"Phase 1 infrastructure error ({err_summary}); excluded from detection rate.")
 
-                    # 2. axe-core a11y scan
-                    a11y = run_axe_scan(base_url)
-                    a11y_ids = sorted({v.id for v in a11y.violations})
-                    if scenario.category == "baseline" or baseline_a11y_ids is None:
-                        if scenario.category == "baseline":
-                            baseline_a11y_ids = set(a11y_ids)
-                        new_a11y: list[str] = []
-                    else:
-                        new_a11y = sorted(set(a11y_ids) - baseline_a11y_ids)
+                    # 2. axe-core a11y scan (isolated so one scenario failure doesn't discard others)
+                    a11y_ids: list[str] = []
+                    new_a11y: list[str] = []
+                    try:
+                        a11y = run_axe_scan(base_url)
+                        a11y_ids = sorted({v.id for v in a11y.violations})
+                        if scenario.category == "baseline" or baseline_a11y_ids is None:
+                            if scenario.category == "baseline":
+                                baseline_a11y_ids = set(a11y_ids)
+                        else:
+                            new_a11y = sorted(set(a11y_ids) - baseline_a11y_ids)
+                    except Exception as exc:
+                        notes.append(f"axe-core error: {type(exc).__name__}: {exc}")
                     a11y_detected = len(new_a11y) > 0
 
                     # 3. Optional Phase 2A LangGraph loop
@@ -302,7 +409,6 @@ def run_benchmark(
                     agentic_total = 0
                     agentic_detected = False
                     agentic_failures: list[dict[str, Any]] = []
-                    notes: list[str] = []
 
                     if compiled_graph is not None:
                         agentic_ran = True
@@ -347,29 +453,20 @@ def run_benchmark(
                             )
                             agentic_failures = collect_agentic_failures(execution, triage)
 
-                    # 4. Selector-drift Healer evaluation
+                    # 4. Selector-drift Healer evaluation (pass repo src_test directly so heal.patch uses
+                    # repo-relative paths; heal_test_file verifies inside its own temp dir and never mutates in place).
                     heal_attempted = heal_healed = heal_verified = False
                     heal_old = heal_new = None
                     if scenario.category == "selector_drift" and scenario.heal_source_test and run_agentic:
                         repo_root = _resolve_repo_root()
-                        drift_dir = tmp_root_path / scenario.id
                         src_test = Path(scenario.heal_source_test)
                         if not src_test.is_file():
                             src_test = repo_root / scenario.heal_source_test
-                        drift_test_copy = drift_dir / src_test.name
-                        shutil.copy2(src_test, drift_test_copy)
-                        src_conftest = src_test.parent / "conftest.py"
-                        if src_conftest.is_file():
-                            shutil.copy2(src_conftest, drift_dir / "conftest.py")
-                        raw_fast = os.environ.get("QA_FAST_TIMEOUT_MS", "3000")
-                        try:
-                            heal_timeout_ms = max(500, int(raw_fast))
-                        except ValueError:
-                            heal_timeout_ms = 3000
+                        heal_timeout_ms = _sanitize_fast_timeout_ms(3000)
                         for attempt in range(2):
                             try:
                                 heal_res = heal_test_file(
-                                    target_file=drift_test_copy,
+                                    target_file=src_test,
                                     base_url=base_url,
                                     output_dir=scen_out,
                                     model_name=model_name,
@@ -397,13 +494,16 @@ def run_benchmark(
                     latency = round(time.monotonic() - scen_t0, 2)
 
                     if lf_client is not None:
-                        lf_client.score_current_trace(name="combined_detected", value=float(combined_detected))
-                        lf_client.score_current_trace(name="latency_seconds", value=latency)
-                        if heal_attempted:
-                            lf_client.score_current_trace(
-                                name="heal_verified_passing",
-                                value=float(heal_verified),
-                            )
+                        try:
+                            lf_client.score_current_trace(name="combined_detected", value=float(combined_detected))
+                            lf_client.score_current_trace(name="latency_seconds", value=latency)
+                            if heal_attempted:
+                                lf_client.score_current_trace(
+                                    name="heal_verified_passing",
+                                    value=float(heal_verified),
+                                )
+                        except Exception as exc:
+                            notes.append(f"Langfuse score error: {type(exc).__name__}: {exc}")
 
                     results.append(
                         ScenarioResult(
@@ -415,6 +515,7 @@ def run_benchmark(
                             phase1_passed=p1_passed,
                             phase1_failed=p1_failed,
                             phase1_detected=p1_detected,
+                            phase1_error=p1_error,
                             phase1_failures=p1_failures,
                             a11y_violations=a11y_ids,
                             new_a11y_violations=new_a11y,
@@ -483,13 +584,23 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    payload = run_benchmark(
-        fixtures_dir=Path(args.fixtures),
-        output_dir=Path(args.output_dir),
-        model_name=args.model,
-        run_agentic=not args.skip_agentic,
-        scenario_filter=args.scenarios,
-    )
+    try:
+        payload = run_benchmark(
+            fixtures_dir=Path(args.fixtures),
+            output_dir=Path(args.output_dir),
+            model_name=args.model,
+            run_agentic=not args.skip_agentic,
+            scenario_filter=args.scenarios,
+        )
+    except ModuleNotFoundError as exc:
+        print(
+            f"Missing optional dependency ({exc.name}). Install with: pip install -e '.[agentic]'",
+            file=sys.stderr,
+        )
+        return 2
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     s = payload["summary"]
     print(
         f"Benchmark complete | detection={s['detection_rate_combined']} | "

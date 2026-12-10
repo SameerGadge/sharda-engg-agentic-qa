@@ -62,11 +62,14 @@ _HTTP_QUOTA_STATUS_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _RETRY_DELAY_FIELD_RE = re.compile(r"""['"]retryDelay['"]\s*:\s*['"](\d+(?:\.\d+)?)s['"]""")
+_RETRY_IN_MS_RE = re.compile(r"retry\s+in\s+(\d+(?:\.\d+)?)ms\b", flags=re.IGNORECASE)
 _RETRY_IN_TEXT_RE = re.compile(
-    r"retry\s+in\s+(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+(?:\.\d+)?)s)?",
+    r"retry\s+in\s+(?:(\d+)h\s*)?(?:(\d+)m(?!s)\s*)?(?:(\d+(?:\.\d+)?)s\b)?",
     flags=re.IGNORECASE,
 )
-_QUOTA_DIM_MODEL_RE = re.compile(r"""['"]model['"]\s*:\s*['"]([A-Za-z0-9._-]+)['"]""")
+_QUOTA_DIM_MODEL_RE = re.compile(
+    r"""['"]model['"]\s*:\s*['"](?:models/)?([A-Za-z0-9._-]+)['"]"""
+)
 
 _rotation_lock = threading.Lock()
 _rotation_cursor = 0
@@ -101,16 +104,37 @@ def _cooldown_file_lock(path: Path | None) -> Iterator[None]:
         yield
         return
     lock_path = path.parent / f"{path.name}.lock"
+    lock_fd: int | None = None
+    locked = False
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with lock_path.open("a+", encoding="utf-8") as lock_fh:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        if not lock_path.is_symlink():
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            lock_fd = os.open(str(lock_path), flags, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            locked = True
     except OSError:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            lock_fd = None
+        locked = False
+
+    try:
         yield
+    finally:
+        if lock_fd is not None:
+            if locked:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 def _load_active_cooldowns_locked(now: float) -> dict[str, float]:
@@ -182,12 +206,16 @@ def parse_rate_limit_details(model_name: str, exc: BaseException) -> tuple[float
     if field_match:
         delay_sec = float(field_match.group(1))
     else:
-        human_match = _RETRY_IN_TEXT_RE.search(text)
-        if human_match and any(human_match.groups()):
-            hours = int(human_match.group(1) or 0)
-            minutes = int(human_match.group(2) or 0)
-            seconds = float(human_match.group(3) or 0.0)
-            delay_sec = hours * 3600.0 + minutes * 60.0 + seconds
+        ms_match = _RETRY_IN_MS_RE.search(text)
+        if ms_match:
+            delay_sec = float(ms_match.group(1)) / 1000.0
+        else:
+            human_match = _RETRY_IN_TEXT_RE.search(text)
+            if human_match and any(human_match.groups()):
+                hours = int(human_match.group(1) or 0)
+                minutes = int(human_match.group(2) or 0)
+                seconds = float(human_match.group(3) or 0.0)
+                delay_sec = hours * 3600.0 + minutes * 60.0 + seconds
 
     if delay_sec is None:
         lower = text.lower()
@@ -224,14 +252,20 @@ def mark_model_rate_limited(model_name: str, exc: BaseException) -> tuple[float,
     return delay_sec, affected
 
 
-def is_model_cooling_down(model_name: str) -> bool:
-    """Return True if *model_name* is currently on quota cooldown."""
+def get_model_cooldown_expiry(model_name: str) -> float:
+    """Return the active cooldown expiry epoch seconds for *model_name*, or 0.0 if healthy."""
     now = time.time()
     path = _cooldown_file_path()
     with _rotation_lock:
         with _cooldown_file_lock(path):
             active = _load_active_cooldowns_locked(now)
-            return active.get(model_name, 0.0) > now
+            expiry = active.get(model_name, 0.0)
+            return expiry if expiry > now else 0.0
+
+
+def is_model_cooling_down(model_name: str) -> bool:
+    """Return True if *model_name* is currently on quota cooldown."""
+    return get_model_cooldown_expiry(model_name) > 0.0
 
 
 def reset_model_rotation(*, clear_cooldowns: bool = True) -> None:

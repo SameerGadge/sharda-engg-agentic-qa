@@ -22,6 +22,7 @@ from agentic_qa.utils import (
     format_target_label,
     parse_junit_xml_records,
     read_json_if_exists,
+    safe_href,
     to_ist_timestamp,
 )
 
@@ -147,7 +148,8 @@ def build_dashboard_data(
                     normalized["timestamp"] = _to_ist_timestamp(str(normalized["timestamp"]))
                 history.append(normalized)
 
-    bench_sum = (benchmark or {}).get("summary") or {}
+    raw_bench_sum = (benchmark or {}).get("summary")
+    bench_sum = raw_bench_sum if isinstance(raw_bench_sum, dict) else {}
     if append_history:
         history_entry = {
             "timestamp": generated_at,
@@ -260,6 +262,8 @@ def _render_failure_list(
     """Render failed test items with concise failure/triage details."""
     items_html = ""
     for f in failures:
+        if not isinstance(f, dict):
+            continue
         name = html.escape(str(f.get("test_name") or "unknown"))
         badges = ""
         if f.get("classification"):
@@ -307,19 +311,21 @@ def render_dashboard_html(
     enquiry_lab_href: str = "enquiry_lab.html",
 ) -> str:
     """Render a self-contained static HTML dashboard from *data*."""
-    safe_lab_href = html.escape(enquiry_lab_href, quote=True)
-    p1 = data.get("phase1")
-    p2a_sum = (data.get("phase2a") or {}).get("summary") or {}
-    p2a_plan = (data.get("phase2a") or {}).get("plan") or {}
-    p2a_triage = (data.get("phase2a") or {}).get("triage") or {}
-    p2a_failures = (data.get("phase2a") or {}).get("failures") or []
-    p2b_sum = (data.get("phase2b") or {}).get("summary") or {}
-    a11y = (data.get("phase2b") or {}).get("a11y") or {}
-    visual = (data.get("phase2b") or {}).get("visual") or {}
-    personas = (data.get("phase2b") or {}).get("personas") or {}
-    p3 = data.get("phase3") or {}
-    p3_sum = p3.get("summary") or {}
-    p3_scenarios = p3.get("scenarios") or []
+    safe_lab_href = html.escape(safe_href(enquiry_lab_href) or "enquiry_lab.html", quote=True)
+    p1 = data.get("phase1") if isinstance(data.get("phase1"), dict) else None
+    p2a_block = data.get("phase2a") if isinstance(data.get("phase2a"), dict) else {}
+    p2a_sum = p2a_block.get("summary") if isinstance(p2a_block.get("summary"), dict) else {}
+    p2a_plan = p2a_block.get("plan") if isinstance(p2a_block.get("plan"), dict) else {}
+    p2a_triage = p2a_block.get("triage") if isinstance(p2a_block.get("triage"), dict) else {}
+    p2a_failures = [f for f in (p2a_block.get("failures") or []) if isinstance(f, dict)] if isinstance(p2a_block.get("failures"), list) else []
+    p2b_block = data.get("phase2b") if isinstance(data.get("phase2b"), dict) else {}
+    p2b_sum = p2b_block.get("summary") if isinstance(p2b_block.get("summary"), dict) else {}
+    a11y = p2b_block.get("a11y") if isinstance(p2b_block.get("a11y"), dict) else {}
+    visual = p2b_block.get("visual") if isinstance(p2b_block.get("visual"), dict) else {}
+    personas = p2b_block.get("personas") if isinstance(p2b_block.get("personas"), dict) else {}
+    p3 = data.get("phase3") if isinstance(data.get("phase3"), dict) else {}
+    p3_sum = p3.get("summary") if isinstance(p3.get("summary"), dict) else {}
+    p3_scenarios = [s for s in (p3.get("scenarios") or []) if isinstance(s, dict)] if isinstance(p3.get("scenarios"), list) else []
 
     p1_val = f"{p1['passed']}/{p1['total']}" if p1 else "No JUnit input"
     p1_tone = _status_tone(p1["status"]) if p1 else "neutral"
@@ -348,9 +354,9 @@ def render_dashboard_html(
     fp_p1 = _pct(p3_sum.get("false_positive_rate_phase1"))
     fp_ag = _pct(p3_sum.get("false_positive_rate_agentic"))
     heal_acc = _pct(p3_sum.get("healing_accuracy"))
-    tokens = int(p3_sum.get("total_tokens") or 0)
-    actual_usd = float(p3_sum.get("actual_free_tier_usd") or 0.0)
-    est_usd = float(p3_sum.get("estimated_paid_equivalent_usd") or 0.0)
+    tokens = _safe_int(p3_sum.get("total_tokens"), 0)
+    actual_usd = _safe_float(p3_sum.get("actual_free_tier_usd"), 0.0)
+    est_usd = _safe_float(p3_sum.get("estimated_paid_equivalent_usd"), 0.0)
     latency = p3_sum.get("total_latency_seconds")
     latency_str = html.escape(str(0.0 if latency is None else latency))
 
@@ -361,8 +367,9 @@ def render_dashboard_html(
         cat = str(s.get("category", ""))
         is_baseline = cat == "baseline"
         scen_id = str(s.get("scenario_id", ""))
-        p1_cell = f"{s.get('phase1_passed', 0)}/{s.get('phase1_total', 0)}"
-        s_p1_fails = s.get("phase1_failures") or []
+        p1_cell = f"{_safe_int(s.get('phase1_passed'), 0)}/{_safe_int(s.get('phase1_total'), 0)}"
+        raw_p1_fails = s.get("phase1_failures")
+        s_p1_fails = [f for f in raw_p1_fails if isinstance(f, dict)] if isinstance(raw_p1_fails, list) else []
         if s_p1_fails:
             p1_pill_cls = "fail-pill-bad" if is_baseline else "fail-pill-ok"
             p1_pill_lbl = (
@@ -377,13 +384,17 @@ def render_dashboard_html(
             )
         else:
             p1_pill = ""
-        new_a11y = ", ".join(s.get("new_a11y_violations") or []) or "none"
+        raw_new_a11y = s.get("new_a11y_violations")
+        new_a11y = (
+            ", ".join(str(v) for v in raw_new_a11y) if isinstance(raw_new_a11y, list) and raw_new_a11y else "none"
+        )
         ag_cell = (
-            f"{s.get('agentic_status')} ({s.get('agentic_passed', 0)}/{s.get('agentic_total', 0)})"
+            f"{s.get('agentic_status')} ({_safe_int(s.get('agentic_passed'), 0)}/{_safe_int(s.get('agentic_total'), 0)})"
             if s.get("agentic_ran")
             else "skipped"
         )
-        s_ag_fails = s.get("agentic_failures") or []
+        raw_ag_fails = s.get("agentic_failures")
+        s_ag_fails = [af for af in raw_ag_fails if isinstance(af, dict)] if isinstance(raw_ag_fails, list) else []
         ag_expected: list[dict[str, Any]] = []
         ag_false_positives: list[dict[str, Any]] = []
         ag_script_errors: list[dict[str, Any]] = []
@@ -438,7 +449,7 @@ def render_dashboard_html(
             )
         else:
             heal_cell = "—"
-        s_tokens = int(s.get("total_tokens") or 0)
+        s_tokens = _safe_int(s.get("total_tokens"), 0)
         s_lat = s.get("latency_seconds")
         s_lat_str = html.escape(str(0 if s_lat is None else s_lat))
         scenario_rows_html += (

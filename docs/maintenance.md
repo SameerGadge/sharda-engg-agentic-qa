@@ -7,7 +7,7 @@ This document describes every file, fixture, selector contract, and CI configura
 ## 1. Packaging & Configuration
 
 ### [`pyproject.toml`](../pyproject.toml)
-- **Dependencies:** `pytest>=8.0.0`, `pytest-playwright>=0.6.2`.
+- **Dependencies:** `playwright>=1.49.0`, `pytest>=8.0.0`, `pytest-playwright>=0.6.2`.
 - **`[tool.pytest.ini_options]`:**
   - `testpaths = ["tests"]`: restricts test discovery to `tests/`.
   - `pythonpath = ["."]`: allows `from tests.conftest import ...` regardless of whether `pytest` is invoked directly or via `python -m pytest`.
@@ -15,7 +15,7 @@ This document describes every file, fixture, selector contract, and CI configura
 - **Target Selection (`tests/conftest.py`):**
   - `pytest` (default; backward-compatible `--target fixtures`) automatically serves `fixtures/` over `127.0.0.1` (override the local mirror directory with `--fixtures-dir <path>`).
   - `pytest --live` (or `--target live`) runs read-only against `https://sharda-engg.in`.
-  - `pytest --base-url <url>` overrides `--live`/`--target` for custom/benchmark servers.
+  - `pytest --base-url <url>` targets a custom/benchmark server (mutually exclusive with `--live`/`--target`/`--fixtures-dir`).
 
 ### [`.gitignore`](../.gitignore)
 Excludes Python virtual environments (`.venv/`, `venv/`), bytecode/build artifacts (`__pycache__/`, `*.egg-info/`, `.pytest_cache/`), Playwright failure artifacts (`test-results/`, `playwright-report/`, `blob-report/`), environment files (`.env`, `.env.*` except `.env.example`), and macOS `.DS_Store` files.
@@ -32,7 +32,7 @@ The target site embeds third-party resources (Google Maps iframe, Cloudflare ema
 - **`FirstPartyDiagnostics`**
   - Attaches listeners to `console`, `pageerror`, `requestfailed`, and `response`.
   - **`_on_console`**: records `error`-level messages originating from the first-party host (or without a source URL when not referencing `google.com`, `gstatic.com`, `googleapis.com`, or `cloudflare`).
-  - **`_on_page_error`**: records any uncaught JavaScript exception in the page.
+  - **`_on_page_error`**: records uncaught JavaScript exceptions from first-party origins (filtering out exclusively third-party iframe/noise stack traces).
   - **`_on_request_failed`**: records failed requests on the first-party host, ignoring `ERR_ABORTED` from navigation/teardown.
   - **`_on_response`**: records first-party responses with HTTP status `>= 400`.
   - **`assert_clean()`**: fails the test if any of the four lists are non-empty.
@@ -105,7 +105,7 @@ Validates contact links, media assets, and overall first-party runtime health.
 - **Permissions:** `contents: read` (least privilege).
 - **Jobs & Steps:**
   - `lint`: installs `ruff` and runs `ruff check src tests tests_agentic`.
-  - `playwright-ci`: installs base package dependencies (`pip install -e .`), installs Chromium (`playwright install --with-deps chromium`), runs `pytest tests -v --target "${INPUT_TARGET:-live}"`, and uploads `test-results/` on failure (`retention-days: 14`).
+  - `playwright-ci`: installs base package dependencies (`pip install -e .`), installs Chromium (`playwright install --with-deps chromium`), runs `pytest tests -v --target "${INPUT_TARGET:-$DEFAULT_TARGET}"` (defaulting to `fixtures` on push/PR and `live` on nightly schedule), and uploads `test-results/` on failure (`retention-days: 14`).
   - `agentic-tests`: installs `pip install -e ".[agentic]"` + Chromium and runs `pytest -v tests_agentic --noconftest -o addopts=""`.
 
 ---
@@ -160,7 +160,7 @@ Validates contact links, media assets, and overall first-party runtime health.
 - Keeps **CSV ingestion & execution** (`enquiry_tests.py`) separate from **CSV creation** (`enquiry_creation.py`), **LLM synthetic generation** (`enquiry_synthetic.py`), and the **Enquiry Lab UI** (`enquiry_dashboard.py`), independent from the Phase 1 CI gate. Base CSV/dashboard imports remain usable without `pydantic` or `google-genai`.
 - `enquiry_synthetic.py` (`agentic-enquiry-generate` / `agentic-enquiry-test generate`) accepts user-defined `--rows`, `--languages`, and `--edge-cases`, builds the prompt first (`--prompt-only` to inspect before creation), and invokes Gemini structured output (`store=False`).
 - `enquiry_dashboard.py` (`agentic-enquiry-lab`, also linked at `enquiry_lab.html` / `/enquiry-lab` from the main dashboard) combines Synthetic Prompt Preview, Synthetic CSV Generation, CSV Form Testing, and Recent Runs History (`history.json`, storing both parameters and results).
-- Expects the 4-column CSV schema `case_id,name,phone,expected_error` (UTF-8 BOM-safe), allows arbitrary `expected_error` strings so site error copy updates fail cleanly in browser assertions, verifies field-specific `aria-invalid` on known validation errors, logs/surfaces any synthetic label mismatches against the `script.js` validation mirror, and writes `results.json`, `results.csv` (LF line endings), and `history.json` to `artifacts/enquiry_tests/`. Note: synthetic and result CSVs intentionally preserve raw security/edge-case test payloads (such as `=CMD|...`) verbatim—treat exported CSVs as plain text data and do not execute spreadsheet formulas when inspecting them in Excel.
+- Expects the 4-column CSV schema `case_id,name,phone,expected_error` (UTF-8 BOM-safe), allows arbitrary `expected_error` strings so site error copy updates fail cleanly in browser assertions, verifies field-specific `aria-invalid` on known validation errors, logs/surfaces any synthetic label mismatches against the `script.js` validation mirror, and writes `results.json`, `results.csv` (LF line endings), and `history.json` to `artifacts/enquiry_tests/`. Note: input/synthetic CSVs and `results.json` preserve raw edge-case payloads verbatim so datasets remain re-runnable, while exported `results.csv` neutralizes spreadsheet-formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) with a leading `'` for safe viewing in Excel/Sheets.
 
 ---
 

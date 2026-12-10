@@ -224,7 +224,7 @@ def _normalize_playwright_assertions(code: str) -> str:
                     lambda m: (
                         f".not_{m.group(1)}("
                         if m.group(1).startswith("to_")
-                        else f".not_{_to_snake_method('', m.group(1))}("
+                        else f".not_{_to_snake_method('', m.group(1)[2:])}("
                     ),
                     line,
                 )
@@ -454,7 +454,7 @@ def _find_script_issues(code: str) -> list[str]:
                         uses_dom_form_submit = True
                     if any(tok in sub.value.upper() for tok in ("%21", "%28", "%29", "%27", "%2A")):
                         checks_unreserved_pct = True
-                    if "option" in sub.value.lower():
+                    if re.search(r"\boption\b", sub.value.lower()):
                         uses_option_locator = True
             if not has_assertion:
                 issues.append(
@@ -464,6 +464,23 @@ def _find_script_issues(code: str) -> list[str]:
                 issues.append(
                     f"`{node.name}` stubs `window.open` (`window.__openedWindows`) "
                     "without asserting the captured `window.__openedWindows` entries."
+                )
+            fn_source = ast.get_source_segment(code, node) or ""
+            if (
+                "#enquiry-form" in fn_source
+                and (
+                    "button[type='submit']" in fn_source
+                    or 'button[type="submit"]' in fn_source
+                    or "type='submit'" in fn_source
+                    or 'type="submit"' in fn_source
+                )
+                and ".click(" in fn_source
+                and "window.open" not in fn_source
+                and "__openedWindows" not in fn_source
+            ):
+                issues.append(
+                    f"`{node.name}` submits `#enquiry-form` without stubbing `window.open` via `page.add_init_script(...)`; "
+                    "stub `window.open` before navigation so runs remain strictly read-only."
                 )
             if uses_dom_form_submit:
                 issues.append(
@@ -489,7 +506,6 @@ def _find_script_issues(code: str) -> list[str]:
                 issues.append(
                     f"`{node.name}` calls `time.sleep(...)`; use deterministic Playwright `expect(...)` waits instead."
                 )
-            fn_source = ast.get_source_segment(code, node) or ""
             if "label[for=" in fn_source and ".labels" not in fn_source and "closest(" not in fn_source:
                 checks_label_for_without_wrapping = True
             if (

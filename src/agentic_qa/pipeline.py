@@ -377,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
         from agentic_qa.dashboard_server import serve_dashboards
 
         phase1_junit = art / "phase1" / "junit.xml"
-        serve_dashboards(
+        dash_rc = serve_dashboards(
             artifacts_dir=art,
             output_dir=art / "dashboard",
             lab_output_dir=art / "enquiry_lab",
@@ -387,6 +387,9 @@ def main(argv: list[str] | None = None) -> int:
             fixtures_dir=Path(args.fixtures),
             phase1_junit=phase1_junit if phase1_junit.is_file() else None,
         )
+        if failed:
+            return 1
+        return int(dash_rc or 0)
 
     return 1 if failed else 0
 

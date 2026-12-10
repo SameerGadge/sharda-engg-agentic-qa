@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import ast
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
 import time
+import tokenize
 from typing import Any
 from urllib.parse import urlparse
 import xml.etree.ElementTree as ET
@@ -56,6 +58,31 @@ def read_json_if_exists(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def safe_href(href: str | None) -> str | None:
+    """Return *href* if it is a safe relative path or http(s) URL; otherwise None."""
+    if not href:
+        return None
+    cleaned = str(href).strip()
+    if not cleaned:
+        return None
+    # Reject ASCII control characters (browsers strip tabs/newlines before scheme parsing).
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    # Reject protocol-relative URLs (`//host/...`) and backslashes.
+    if cleaned.startswith("//") or "\\" in cleaned:
+        return None
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme and scheme not in {"http", "https"}:
+        return None
+    if scheme in {"http", "https"} and not parsed.hostname:
+        return None
+    return cleaned
+
+
 def format_target_label(raw: Any, fallback: str = "n/a") -> str:
     """Format a URL target cleanly for dashboard display."""
     text = str(raw or "").strip()
@@ -74,8 +101,6 @@ ALLOWED_GENERATED_IMPORTS = frozenset(
         "itertools",
         "json",
         "math",
-        "playwright",
-        "playwright.async_api",
         "playwright.sync_api",
         "pytest",
         "re",
@@ -86,13 +111,66 @@ ALLOWED_GENERATED_IMPORTS = frozenset(
     }
 )
 
-# Restrict `from <mod> import <sym>` on stdlib modules that re-export dangerous internals
-# (e.g., `typing.sys`, `typing.io`, `collections._sys`, `json.codecs`).
+# Restrict `from <mod> import <sym>` on stdlib/test modules that re-export dangerous internals
+# (e.g., `typing.sys`, `pytest.importorskip`, `string.Formatter`, `playwright.sync_api.sync_playwright`).
 ALLOWED_STDLIB_IMPORT_SYMBOLS: dict[str, frozenset[str]] = {
     "__future__": frozenset({"annotations"}),
     "collections": frozenset({"Counter", "OrderedDict", "defaultdict", "deque", "namedtuple"}),
     "datetime": frozenset({"date", "datetime", "time", "timedelta", "timezone"}),
     "json": frozenset({"JSONDecodeError", "dumps", "loads"}),
+    "playwright.sync_api": frozenset(
+        {
+            "ConsoleMessage",
+            "Error",
+            "Locator",
+            "Page",
+            "Request",
+            "Response",
+            "TimeoutError",
+            "expect",
+        }
+    ),
+    "pytest": frozenset({"approx", "fail", "mark", "param", "raises"}),
+    "re": frozenset(
+        {
+            "ASCII",
+            "DOTALL",
+            "I",
+            "IGNORECASE",
+            "M",
+            "MULTILINE",
+            "Match",
+            "Pattern",
+            "S",
+            "U",
+            "UNICODE",
+            "VERBOSE",
+            "X",
+            "compile",
+            "escape",
+            "findall",
+            "finditer",
+            "fullmatch",
+            "match",
+            "search",
+            "split",
+            "sub",
+            "subn",
+        }
+    ),
+    "string": frozenset(
+        {
+            "ascii_letters",
+            "ascii_lowercase",
+            "ascii_uppercase",
+            "digits",
+            "hexdigits",
+            "octdigits",
+            "printable",
+            "punctuation",
+            "whitespace",
+        }
+    ),
     "typing": frozenset(
         {
             "Any",
@@ -131,24 +209,84 @@ ALLOWED_STDLIB_IMPORT_SYMBOLS: dict[str, frozenset[str]] = {
 
 BLOCKED_MODULE_ATTRS = frozenset(
     {
+        "Formatter",
+        "MonkeyPatch",
+        "PytestPluginManager",
+        "Pytester",
+        "async_playwright",
+        "asyncio",
         "builtins",
+        "cmdline",
         "codecs",
+        "connect",
+        "connect_over_cdp",
+        "console_main",
+        "ctypes",
+        "enum",
+        "functools",
+        "gc",
+        "get_field",
+        "hookimpl",
+        "hookspec",
         "http",
         "importlib",
+        "importorskip",
         "inspect",
         "io",
+        "launch",
+        "launch_persistent_context",
+        "main",
+        "marshal",
+        "nt",
         "operator",
         "os",
         "pathlib",
+        "pdf",
+        "pickle",
+        "posix",
+        "pty",
+        "register_assert_rewrite",
+        "set_input_files",
         "shutil",
+        "signal",
         "socket",
+        "storage_state",
         "subprocess",
+        "sync_playwright",
         "sys",
         "_sys",
+        "tempfile",
+        "threading",
+        "traceback",
+        "tracing",
         "types",
         "urllib",
+        "urlopen",
+        "vformat",
+        "warnings",
+        "weakref",
+        "webbrowser",
+        "zipimport",
     }
 )
+
+BLOCKED_PLAYWRIGHT_PATH_METHODS = frozenset(
+    {
+        "add_init_script",
+        "add_script_tag",
+        "add_style_tag",
+        "fulfill",
+        "pdf",
+        "screenshot",
+        "stop",
+        "storage_state",
+    }
+)
+
+BLOCKED_REQUEST_METHODS = frozenset({"delete", "fetch", "get", "head", "patch", "post", "put"})
+
+_PEP263_CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)", re.ASCII)
+_DISALLOWED_GOTO_SCHEMES = ("file:", "ftp:", "javascript:", "chrome:", "chrome-extension:", "data:")
 
 BLOCKED_CALL_NAMES = frozenset(
     {
@@ -189,11 +327,17 @@ BLOCKED_FRAME_ATTRS = frozenset(
 
 BLOCKED_PYTEST_FIXTURES = frozenset(
     {
+        "browser",
+        "browser_context_args",
+        "browser_type",
         "cache",
         "capfd",
         "caplog",
         "capsys",
+        "launch_browser",
         "monkeypatch",
+        "new_context",
+        "playwright",
         "pytestconfig",
         "pytester",
         "recwarn",
@@ -207,38 +351,98 @@ BLOCKED_PYTEST_FIXTURES = frozenset(
 )
 
 
+def _is_blocked_attr_name(attr: str) -> bool:
+    if attr in ALLOWED_DUNDER_ATTRS:
+        return False
+    if attr.startswith("_"):
+        return True
+    return attr in BLOCKED_FRAME_ATTRS or attr in BLOCKED_MODULE_ATTRS
+
+
+def _extract_string_fragments(expr: ast.expr) -> str:
+    """Flatten literal/concatenated/f-string expressions into a single lowercased string for scheme checks."""
+    parts: list[str] = []
+
+    def _walk(node: ast.expr) -> None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            parts.append(node.value)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            _walk(node.left)
+            _walk(node.right)
+        elif isinstance(node, ast.JoinedStr):
+            for val in node.values:
+                _walk(val)
+
+    _walk(expr)
+    return "".join(parts).strip().lower()
+
+
+def _assigned_target_names(target: ast.expr) -> list[str]:
+    names: list[str] = []
+    if isinstance(target, ast.Name):
+        names.append(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.extend(_assigned_target_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.extend(_assigned_target_names(target.value))
+    return names
+
+
 def find_unsafe_python_issues(
-    code: str,
+    code: str | bytes,
     *,
     extra_allowed_imports: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Return security issues for disallowed imports, builtins, or sandbox escapes in Python *code*."""
+    """Return security issues for disallowed imports, builtins, or sandbox escapes in Python *code*.
+
+    Fails closed on non-UTF-8 bytes, PEP 263 coding cookies, NUL bytes, or SyntaxError so
+    import-time smuggling cannot bypass AST inspection.
+    """
+    if isinstance(code, bytes):
+        try:
+            detected_enc, _ = tokenize.detect_encoding(io.BytesIO(code).readline)
+        except (SyntaxError, LookupError) as exc:
+            return [f"Line 1: Disallowed or invalid source encoding in generated test code: {exc}."]
+        if detected_enc.lower() not in {"utf-8", "utf-8-sig"}:
+            return [
+                f"Line 1: Disallowed PEP 263 source encoding `{detected_enc}` in generated test code (UTF-8 only)."
+            ]
+        try:
+            text = code.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return [f"Line 1: Non-UTF-8 bytes in generated test code: {exc}."]
+    else:
+        text = code
+
+    if "\x00" in text:
+        return ["Line 1: Disallowed NUL byte in generated test code."]
+
+    for line_no, raw_line in enumerate(text.splitlines()[:2], start=1):
+        if _PEP263_CODING_RE.match(raw_line):
+            return [
+                f"Line {line_no}: Disallowed PEP 263 coding cookie in generated test code."
+            ]
+
     try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return []
+        tree = ast.parse(text)
+    except SyntaxError as exc:
+        return [f"Line {exc.lineno or 1}: SyntaxError in generated test code: {exc.msg}."]
 
     allowed_imports = ALLOWED_GENERATED_IMPORTS | extra_allowed_imports
     issues: list[str] = []
 
-    # Track aliases of imported stdlib modules so `import typing as t; t.sys` is caught.
-    stdlib_aliases: dict[str, str] = {}
-    # Allow only literal 2- or 3-arg `getattr(obj, "safe_attr"[, default])` calls.
+    # Allow only literal non-starred 2- or 3-arg `getattr(obj, "safe_attr"[, default])` calls.
     safe_getattr_func_ids: set[int] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name in ALLOWED_STDLIB_IMPORT_SYMBOLS:
-                    bound = (alias.asname or alias.name).split(".", 1)[0]
-                    stdlib_aliases[bound] = alias.name
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
             if (
-                len(node.args) in {2, 3}
+                not node.keywords
+                and len(node.args) in {2, 3}
+                and not any(isinstance(arg, ast.Starred) for arg in node.args)
                 and isinstance(node.args[1], ast.Constant)
                 and isinstance(node.args[1].value, str)
-                and not node.args[1].value.startswith("__")
-                and node.args[1].value not in BLOCKED_FRAME_ATTRS
-                and node.args[1].value not in BLOCKED_MODULE_ATTRS
+                and not _is_blocked_attr_name(node.args[1].value)
             ):
                 safe_getattr_func_ids.add(id(node.func))
 
@@ -255,13 +459,29 @@ def find_unsafe_python_issues(
                 issues.append(
                     f"Line {node.lineno}: Disallowed import from `{'.' * node.level}{mod}` in generated test code."
                 )
-            elif mod in ALLOWED_STDLIB_IMPORT_SYMBOLS and mod not in extra_allowed_imports:
+            elif mod in ALLOWED_STDLIB_IMPORT_SYMBOLS:
                 allowed_syms = ALLOWED_STDLIB_IMPORT_SYMBOLS[mod]
                 for alias in node.names:
                     if alias.name == "*" or alias.name not in allowed_syms:
                         issues.append(
                             f"Line {node.lineno}: Disallowed import `from {mod} import {alias.name}` in generated test code."
                         )
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if "pytest_plugins" in _assigned_target_names(target):
+                    issues.append(
+                        f"Line {node.lineno}: Disallowed `pytest_plugins` declaration in generated test code."
+                    )
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            if "pytest_plugins" in _assigned_target_names(node.target):
+                issues.append(
+                    f"Line {node.lineno}: Disallowed `pytest_plugins` declaration in generated test code."
+                )
+        elif isinstance(node, ast.NamedExpr):
+            if node.target.id == "pytest_plugins":
+                issues.append(
+                    f"Line {node.lineno}: Disallowed `pytest_plugins` declaration in generated test code."
+                )
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 if node.func.id in BLOCKED_CALL_NAMES:
@@ -272,20 +492,39 @@ def find_unsafe_python_issues(
                     issues.append(
                         f"Line {node.lineno}: Disallowed dynamic/dunder `getattr()` call in generated test code."
                     )
-            elif isinstance(node.func, ast.Attribute) and node.func.attr == "goto":
+            elif isinstance(node.func, ast.Attribute):
+                method_name = node.func.attr
+                if method_name == "goto":
+                    url_exprs: list[ast.expr] = []
+                    if node.args:
+                        url_exprs.append(node.args[0])
+                    for kw in node.keywords:
+                        if kw.arg == "url":
+                            url_exprs.append(kw.value)
+                    for expr in url_exprs:
+                        flattened = _extract_string_fragments(expr)
+                        if any(
+                            flattened.startswith(scheme) or scheme in flattened
+                            for scheme in _DISALLOWED_GOTO_SCHEMES
+                        ):
+                            issues.append(
+                                f"Line {node.lineno}: Disallowed non-http navigation scheme in `.goto()` in generated test code."
+                            )
+                if method_name in BLOCKED_PLAYWRIGHT_PATH_METHODS:
+                    if any(kw.arg == "path" for kw in node.keywords):
+                        issues.append(
+                            f"Line {node.lineno}: Disallowed filesystem `path=` argument in `.{method_name}()` in generated test code."
+                        )
                 if (
-                    node.args
-                    and isinstance(node.args[0], ast.Constant)
-                    and isinstance(node.args[0].value, str)
-                    and node.args[0].value.strip().lower().startswith("file:")
+                    method_name in BLOCKED_REQUEST_METHODS
+                    and isinstance(node.func.value, ast.Attribute)
+                    and node.func.value.attr == "request"
                 ):
                     issues.append(
-                        f"Line {node.lineno}: Disallowed `file:` navigation in `.goto()` in generated test code."
+                        f"Line {node.lineno}: Disallowed direct HTTP client call `.request.{method_name}()` in generated test code."
                     )
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if node.id in BLOCKED_CALL_NAMES:
-                # Avoid duplicating if already reported directly via ast.Call above? Check parentless:
-                # Reporting via Name when aliased (e.g. `f = open`) ensures bypasses cannot slip through.
                 issues.append(
                     f"Line {node.lineno}: Disallowed builtin reference `{node.id}` in generated test code."
                 )
@@ -294,21 +533,9 @@ def find_unsafe_python_issues(
                     f"Line {node.lineno}: Disallowed dynamic/aliased `getattr` reference in generated test code."
                 )
         elif isinstance(node, ast.Attribute):
-            if (
-                node.attr.startswith("__")
-                and node.attr.endswith("__")
-                and node.attr not in ALLOWED_DUNDER_ATTRS
-            ) or node.attr in BLOCKED_FRAME_ATTRS:
+            if _is_blocked_attr_name(node.attr):
                 issues.append(
                     f"Line {node.lineno}: Disallowed attribute access `.{node.attr}` in generated test code."
-                )
-            elif (
-                isinstance(node.value, ast.Name)
-                and node.value.id in stdlib_aliases
-                and node.attr in BLOCKED_MODULE_ATTRS
-            ):
-                issues.append(
-                    f"Line {node.lineno}: Disallowed stdlib internal access `{node.value.id}.{node.attr}` in generated test code."
                 )
             elif (
                 node.attr in {"request", "urlopen"}
@@ -318,7 +545,13 @@ def find_unsafe_python_issues(
                 issues.append(
                     f"Line {node.lineno}: Disallowed network access via `urllib.{node.attr}` in generated test code."
                 )
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+        elif isinstance(node, ast.MatchClass):
+            for attr_name in node.kwd_attrs:
+                if _is_blocked_attr_name(attr_name):
+                    issues.append(
+                        f"Line {node.lineno}: Disallowed attribute pattern `{attr_name}` in `match` statement."
+                    )
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             all_args = [
                 *(arg.arg for arg in node.args.posonlyargs),
                 *(arg.arg for arg in node.args.args),
@@ -327,8 +560,20 @@ def find_unsafe_python_issues(
             for arg_name in all_args:
                 if arg_name in BLOCKED_PYTEST_FIXTURES:
                     issues.append(
-                        f"Line {node.lineno}: Disallowed pytest fixture `{arg_name}` in generated test `{node.name}`."
+                        f"Line {node.lineno}: Disallowed pytest fixture `{arg_name}` in `{node.name}`."
                     )
+            for dec in node.decorator_list:
+                if (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Attribute)
+                    and dec.func.attr == "usefixtures"
+                ):
+                    for arg in dec.args:
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            if arg.value in BLOCKED_PYTEST_FIXTURES:
+                                issues.append(
+                                    f"Line {node.lineno}: Disallowed pytest fixture `{arg.value}` in `usefixtures` on `{node.name}`."
+                                )
 
     # Deduplicate identical messages while preserving order (e.g., `open()` reported by Call and Name).
     return list(dict.fromkeys(issues))
@@ -471,10 +716,10 @@ def parse_junit_xml_records(
                 if elem is not None:
                     head_msg = (elem.attrib.get("message") or "").strip()
                     body_txt = (elem.text or "").strip()
-                    if head_msg and body_txt and body_txt != head_msg and head_msg not in body_txt:
-                        msg = f"{head_msg}\n{body_txt}"
+                    if head_msg and body_txt:
+                        msg = body_txt if head_msg in body_txt else f"{head_msg}\n{body_txt}"
                     else:
-                        msg = head_msg or body_txt
+                        msg = body_txt or head_msg
                     failures.append({"test_name": name, "message": msg[:2000]})
 
     passed = max(0, total - failed - errors - skipped)
@@ -486,29 +731,40 @@ def collect_agentic_failures(
     triage: dict[str, Any] | None,
 ) -> list[dict[str, Any]]:
     """Merge Phase 2A execution failures with triage findings by test name."""
+    triage_dict = triage if isinstance(triage, dict) else {}
+    exec_dict = execution if isinstance(execution, dict) else {}
+
     findings_by_name: dict[str, dict[str, Any]] = {}
-    for finding in (triage or {}).get("findings") or []:
-        name = str(finding.get("test_name") or "").strip()
-        if name:
-            findings_by_name[name] = finding
+    raw_findings = triage_dict.get("findings")
+    if isinstance(raw_findings, list):
+        for finding in raw_findings:
+            if not isinstance(finding, dict):
+                continue
+            name = str(finding.get("test_name") or "").strip()
+            if name:
+                findings_by_name[name] = finding
 
     merged: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for failure in (execution or {}).get("failures") or []:
-        name = str(failure.get("test_name") or "unknown").strip()
-        seen.add(name)
-        finding = findings_by_name.get(name) or findings_by_name.get(name.split("[", 1)[0]) or {}
-        if finding.get("test_name"):
-            seen.add(str(finding["test_name"]).strip())
-        merged.append(
-            {
-                "test_name": name,
-                "message": str(failure.get("message") or ""),
-                "classification": finding.get("classification"),
-                "severity": finding.get("severity"),
-                "root_cause": finding.get("root_cause"),
-            }
-        )
+    raw_failures = exec_dict.get("failures")
+    if isinstance(raw_failures, list):
+        for failure in raw_failures:
+            if not isinstance(failure, dict):
+                continue
+            name = str(failure.get("test_name") or "unknown").strip()
+            seen.add(name)
+            finding = findings_by_name.get(name) or findings_by_name.get(name.split("[", 1)[0]) or {}
+            if finding.get("test_name"):
+                seen.add(str(finding["test_name"]).strip())
+            merged.append(
+                {
+                    "test_name": name,
+                    "message": str(failure.get("message") or ""),
+                    "classification": finding.get("classification"),
+                    "severity": finding.get("severity"),
+                    "root_cause": finding.get("root_cause"),
+                }
+            )
 
     seen_bases = {s.split("[", 1)[0] for s in seen}
     for name, finding in findings_by_name.items():

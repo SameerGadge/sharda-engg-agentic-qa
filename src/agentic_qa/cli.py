@@ -9,12 +9,27 @@ import time
 
 from urllib.parse import urlparse
 
-from agentic_qa.graph import build_phase2a_graph
-from agentic_qa.llm import ROTATION_MODELS
-from agentic_qa.nodes.explorer import explorer_node
-from agentic_qa.phase2b_graph import build_phase2b_graph
+from agentic_qa.model_rotation import ROTATION_MODELS
 from agentic_qa.server import serve_fixtures
 from agentic_qa.utils import LIVE_SITE_URL, is_local_http_url
+
+
+def explorer_node(state: dict) -> dict:
+    from agentic_qa.nodes.explorer import explorer_node as _explorer_node
+
+    return _explorer_node(state)
+
+
+def build_phase2a_graph():
+    from agentic_qa.graph import build_phase2a_graph as _build
+
+    return _build()
+
+
+def build_phase2b_graph():
+    from agentic_qa.phase2b_graph import build_phase2b_graph as _build
+
+    return _build()
 
 
 def _is_local_url(url: str) -> bool:
@@ -292,13 +307,28 @@ def main(argv: list[str] | None = None) -> int:
         if args.explore_only:
             if verbose:
                 print("[explorer] starting...", flush=True)
-            result = explorer_node(initial_state)
+            try:
+                result = explorer_node(initial_state)
+            except ModuleNotFoundError as exc:
+                print(
+                    f"Missing optional dependency ({exc.name}). Install with: pip install -e '.[agentic]'",
+                    file=sys.stderr,
+                )
+                return 2
             print(f"Explorer inventory written to {Path(output_dir) / 'inventory.json'}")
             print(json.dumps(result["inventory"]["mobile_metrics"], indent=2))
             return 0
 
         if args.phase2b:
-            final_state = _stream_graph(build_phase2b_graph(), initial_state, verbose=verbose)
+            try:
+                app2b = build_phase2b_graph()
+            except ModuleNotFoundError as exc:
+                print(
+                    f"Missing optional dependency ({exc.name}). Install with: pip install -e '.[agentic]'",
+                    file=sys.stderr,
+                )
+                return 2
+            final_state = _stream_graph(app2b, initial_state, verbose=verbose)
             a11y = final_state.get("a11y_report") or {}
             visual = final_state.get("visual_review") or {}
             print(
@@ -308,7 +338,15 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        final_state = _stream_graph(build_phase2a_graph(), initial_state, verbose=verbose)
+        try:
+            app2a = build_phase2a_graph()
+        except ModuleNotFoundError as exc:
+            print(
+                f"Missing optional dependency ({exc.name}). Install with: pip install -e '.[agentic]'",
+                file=sys.stderr,
+            )
+            return 2
+        final_state = _stream_graph(app2a, initial_state, verbose=verbose)
         triage = final_state["triage"]
         execution = final_state["execution"]
         print(

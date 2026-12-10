@@ -80,9 +80,9 @@ def base_url(request: pytest.FixtureRequest) -> Iterator[str]:
         return
 
     fixtures_dir = Path(custom_fixtures).resolve() if custom_fixtures else FIXTURES_DIR
-    if not fixtures_dir.is_dir():
+    if not fixtures_dir.is_dir() or not (fixtures_dir / "index.html").is_file():
         raise pytest.UsageError(
-            f"Local fixtures directory not found at {fixtures_dir}. "
+            f"Local fixtures directory (with index.html) not found at {fixtures_dir}. "
             "Pass --live or --base-url <url>."
         )
 

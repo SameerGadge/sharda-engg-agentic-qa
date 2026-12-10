@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import urlparse
 
 from agentic_qa.models import ExecutionResult, FailureDetail, QAState
 from agentic_qa.utils import atomic_write_text, find_unsafe_python_issues, parse_junit_xml_records
@@ -93,6 +94,75 @@ def _default_playwright_browsers_path() -> str | None:
     return None
 
 
+def _sandbox_conftest_source(base_url: str) -> str:
+    """Return a minimal pytest conftest enforcing read-only & first-party browser navigation."""
+    parsed = urlparse(base_url)
+    base_scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    allowed_hosts: set[str] = set()
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        allowed_hosts.update({"127.0.0.1", "localhost", "::1"})
+    elif host:
+        allowed_hosts.add(host)
+        if host == "sharda-engg.in":
+            allowed_hosts.add("www.sharda-engg.in")
+        elif host == "www.sharda-engg.in":
+            allowed_hosts.add("sharda-engg.in")
+    blocked_schemes = ["ftp", "chrome", "chrome-extension", "javascript"]
+    if base_scheme != "file":
+        blocked_schemes.append("file")
+    init_js = (
+        "(() => {"
+        "  const origOpen = window.open;"
+        "  window.open = function(url) {"
+        "    const s = String(url || '').trim().toLowerCase();"
+        "    if (s.startsWith('https://wa.me') || s.startsWith('http://wa.me') || s.startsWith('tel:')) {"
+        "      return null;"
+        "    }"
+        "    return origOpen ? origOpen.apply(this, arguments) : null;"
+        "  };"
+        "})();"
+    )
+    return (
+        "from urllib.parse import urlparse\n"
+        "import pytest\n\n"
+        f"_ALLOWED_HOSTS = frozenset({sorted(allowed_hosts)!r})\n"
+        f"_BLOCKED_SCHEMES = frozenset({sorted(blocked_schemes)!r})\n"
+        "_READONLY_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})\n"
+        f"_INIT_JS = {init_js!r}\n\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def _sharda_sandbox_browser_guard(request):\n"
+        "    if 'page' not in request.fixturenames:\n"
+        "        yield\n"
+        "        return\n"
+        "    page = request.getfixturevalue('page')\n\n"
+        "    def _intercept(route):\n"
+        "        req = route.request\n"
+        "        parsed = urlparse(req.url)\n"
+        "        scheme = (parsed.scheme or '').lower()\n"
+        "        req_host = (parsed.hostname or '').lower()\n"
+        "        if scheme in _BLOCKED_SCHEMES:\n"
+        "            route.abort('blockedbyclient')\n"
+        "            return\n"
+        "        if req.method.upper() not in _READONLY_METHODS:\n"
+        "            route.abort('blockedbyclient')\n"
+        "            return\n"
+        "        if (\n"
+        "            req.is_navigation_request()\n"
+        "            and req.frame == page.main_frame\n"
+        "            and req_host\n"
+        "            and _ALLOWED_HOSTS\n"
+        "            and req_host not in _ALLOWED_HOSTS\n"
+        "        ):\n"
+        "            route.abort('blockedbyclient')\n"
+        "            return\n"
+        "        route.continue_()\n\n"
+        "    page.context.route('**/*', _intercept)\n"
+        "    page.context.add_init_script(_INIT_JS)\n"
+        "    yield\n"
+    )
+
+
 def _build_pytest_cmd(
     *,
     target_test: Path,
@@ -104,23 +174,33 @@ def _build_pytest_cmd(
     headed: bool,
     slow_mo: int,
     empty_ini_path: Path | None = None,
+    sandbox_conftest_dir: Path | None = None,
 ) -> list[str]:
+    conftest_flags: list[str]
+    if use_conftest:
+        conftest_flags = []
+    elif sandbox_conftest_dir is not None:
+        conftest_flags = [
+            "--confcutdir",
+            str(sandbox_conftest_dir),
+            *(["-c", str(empty_ini_path)] if empty_ini_path is not None else []),
+            "-W",
+            "ignore:Session-scoped fixtures defined as instance methods are deprecated:pytest.PytestRemovedIn10Warning",
+        ]
+    else:
+        conftest_flags = [
+            "--noconftest",
+            *(["-c", str(empty_ini_path)] if empty_ini_path is not None else []),
+            "-W",
+            "ignore:Session-scoped fixtures defined as instance methods are deprecated:pytest.PytestRemovedIn10Warning",
+        ]
     return [
         sys.executable,
         "-m",
         "pytest",
         str(target_test),
         "-v",
-        *(
-            []
-            if use_conftest
-            else [
-                "--noconftest",
-                *(["-c", str(empty_ini_path)] if empty_ini_path is not None else []),
-                "-W",
-                "ignore:Session-scoped fixtures defined as instance methods are deprecated:pytest.PytestRemovedIn10Warning",
-            ]
-        ),
+        *conftest_flags,
         *(["-x"] if stop_on_first_failure else []),
         *(["--headed"] if headed else []),
         *(["--slowmo", str(slow_mo)] if slow_mo > 0 else []),
@@ -295,8 +375,12 @@ def run_sandboxed_pytest(
     junit_path.unlink(missing_ok=True)
 
     if enforce_ast_safety and test_file_resolved.is_file():
-        code_text = test_file_resolved.read_text(encoding="utf-8")
-        unsafe_issues = find_unsafe_python_issues(code_text)
+        try:
+            raw_bytes = test_file_resolved.read_bytes()
+        except OSError as exc:
+            unsafe_issues = [f"Unable to read generated test file: {exc}"]
+        else:
+            unsafe_issues = find_unsafe_python_issues(raw_bytes)
         if unsafe_issues:
             msg = "SecurityError: Refused to execute unsafe generated test code:\n" + "\n".join(
                 f"- {issue}" for issue in unsafe_issues
@@ -330,6 +414,7 @@ def run_sandboxed_pytest(
         with cwd_ctx as tmp_cwd:
             target_test = test_file_resolved
             empty_ini: Path | None = None
+            sandbox_conftest_dir: Path | None = None
             run_cwd = cwd
             if tmp_cwd is not None:
                 tmp_root = Path(tmp_cwd)
@@ -340,13 +425,25 @@ def run_sandboxed_pytest(
                     shutil.copy2(test_file_resolved, target_test)
                 empty_ini = tmp_root / "pytest_sandbox.ini"
                 empty_ini.write_text("[pytest]\n", encoding="utf-8")
+                (tmp_root / "conftest.py").write_text(
+                    _sandbox_conftest_source(base_url), encoding="utf-8"
+                )
+                sandbox_conftest_dir = tmp_root
                 pw_cache = _default_playwright_browsers_path()
                 if pw_cache:
                     env["PLAYWRIGHT_BROWSERS_PATH"] = pw_cache
                 isolated_home = tmp_root / "sandbox_home"
                 isolated_home.mkdir(exist_ok=True)
                 env["HOME"] = str(isolated_home)
-                env.pop("PYTHONPATH", None)
+                for leak_var in (
+                    "PYTHONPATH",
+                    "XDG_CONFIG_HOME",
+                    "XDG_CACHE_HOME",
+                    "USERPROFILE",
+                    "APPDATA",
+                    "LOCALAPPDATA",
+                ):
+                    env.pop(leak_var, None)
 
             cmd = _build_pytest_cmd(
                 target_test=target_test,
@@ -358,6 +455,7 @@ def run_sandboxed_pytest(
                 headed=headed,
                 slow_mo=slow_mo,
                 empty_ini_path=empty_ini,
+                sandbox_conftest_dir=sandbox_conftest_dir,
             )
             returncode, raw_stdout, raw_stderr = _run_pytest_subprocess(
                 cmd,
@@ -388,12 +486,12 @@ def run_sandboxed_pytest(
 
     duration = round(time.monotonic() - started, 2)
     total, passed, failed, errors, skipped, failures = _parse_junit_xml(junit_path)
-    if returncode != 0 and total == 0 and failed == 0 and errors == 0:
+    if returncode != 0 and failed == 0 and errors == 0:
         errors = 1
         crash_detail = (
             raw_stderr or raw_stdout or f"pytest exited with code {returncode} without writing JUnit XML."
         ).strip()
-        failures = [FailureDetail(test_name="pytest_crash", message=crash_detail[-2000:])]
+        failures = [*failures, FailureDetail(test_name="pytest_crash", message=crash_detail[-2000:])]
     return ExecutionResult(
         exit_code=returncode,
         total=total,

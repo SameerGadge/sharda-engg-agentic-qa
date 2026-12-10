@@ -49,9 +49,14 @@ def triager_node(state: QAState) -> QAState:
         report.overall_status = "healthy"
         report.findings = []
         report.should_open_issue = False
-    elif failure_names and failure_names.issubset({"security_policy", "execution_timeout", "pytest_crash"}):
+    elif failure_names and failure_names.issubset(
+        {"security_policy", "execution_timeout", "pytest_crash", "junit_parse_error"}
+    ):
         report.overall_status = "test_generation_error"
         report.should_open_issue = False
+        for finding in report.findings:
+            if finding.classification in {"real_bug", "selector_drift"}:
+                finding.classification = "test_flaky_or_broken_script"
     else:
         has_actionable = any(
             f.classification in {"real_bug", "selector_drift"} for f in report.findings
@@ -59,7 +64,7 @@ def triager_node(state: QAState) -> QAState:
         if not has_actionable:
             report.should_open_issue = False
             report.overall_status = "test_generation_error"
-        elif report.overall_status == "healthy":
+        elif report.overall_status != "issues_found":
             report.overall_status = "issues_found"
 
     report_dict = report.model_dump()

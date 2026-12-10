@@ -482,7 +482,7 @@ def test_writer_preserves_js_methods_and_survives_unrepaired_syntax(tmp_path: Pa
 
     typo_imports = (
         "from playwright.sync_ip import Page, expect\n"
-        "from playright.syncapi import sync_playwright\n"
+        "from playright.syncapi import Locator\n"
         "def test_advisory_imp(page: Page, base_url: str) -> None:\n"
         "    note = 'from playwright.sync_ip import Page'\n"
         "    expect(page.locator('h1')).to_be_visible()\n"
@@ -490,7 +490,7 @@ def test_writer_preserves_js_methods_and_survives_unrepaired_syntax(tmp_path: Pa
     )
     fixed_imports = _normalize_playwright_imports(typo_imports)
     assert "from playwright.sync_api import Page, expect\n" in fixed_imports
-    assert "from playwright.sync_api import sync_playwright\n" in fixed_imports
+    assert "from playwright.sync_api import Locator\n" in fixed_imports
     assert "note = 'from playwright.sync_ip import Page'" in fixed_imports
     assert _find_script_issues(fixed_imports) == []
 
@@ -706,32 +706,27 @@ def test_executor_blocks_unsafe_code_clears_stale_junit_and_handles_timeout(tmp_
 
 def test_ci_workflows_avoid_shell_injection_and_run_ruff_and_agentic_tests() -> None:
     import re
+    import yaml
 
     workflows_dir = Path(".github/workflows")
-    for wf_path in sorted(workflows_dir.glob("*.yml")):
-        text = wf_path.read_text(encoding="utf-8")
-        # Ensure no run: block interpolates ${{ inputs.* }} directly into shell commands
-        in_run = False
-        run_indent = 0
-        for line in text.splitlines():
-            stripped = line.lstrip()
-            indent = len(line) - len(stripped)
-            if stripped.startswith("run:"):
-                in_run = True
-                run_indent = indent
-                inline = stripped[4:].strip()
-                assert not re.search(r"\$\{\{\s*inputs\.", inline), (
-                    f"Direct inputs interpolation in {wf_path}: {line}"
-                )
-                if inline not in {"|", ">", "|-", ">-"}:
-                    in_run = False
+    untrusted_expr = re.compile(
+        r"\$\{\{\s*(?:inputs\.|github\.event\.|github\.head_ref\b)"
+    )
+    wf_files = sorted(list(workflows_dir.glob("*.yml")) + list(workflows_dir.glob("*.yaml")))
+    assert wf_files
+    for wf_path in wf_files:
+        parsed = yaml.safe_load(wf_path.read_text(encoding="utf-8")) or {}
+        jobs = parsed.get("jobs") or {}
+        for job_name, job in jobs.items():
+            if not isinstance(job, dict):
                 continue
-            if in_run:
-                if stripped and indent <= run_indent:
-                    in_run = False
-                else:
-                    assert not re.search(r"\$\{\{\s*inputs\.", line), (
-                        f"Direct inputs interpolation in {wf_path}: {line}"
+            for step in job.get("steps") or []:
+                if not isinstance(step, dict):
+                    continue
+                run_cmd = step.get("run")
+                if isinstance(run_cmd, str):
+                    assert not untrusted_expr.search(run_cmd), (
+                        f"Direct untrusted expression interpolation in {wf_path} ({job_name}): {run_cmd}"
                     )
 
     ci_text = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
@@ -1297,3 +1292,246 @@ def test_wave3_planner_node_missing_api_key_and_junit_traceback(
     assert total == 1
     assert "AssertionError: bad" in records[0]["message"]
     assert "Traceback line 42" in records[0]["message"]
+
+
+def test_wave_a_sandbox_escapes_junit_tracebacks_and_cooldown_lock(tmp_path: Path) -> None:
+    import pytest
+    from agentic_qa import model_rotation
+    from agentic_qa.nodes.executor import run_sandboxed_pytest
+    from agentic_qa.nodes.writer import _find_script_issues
+    from agentic_qa.utils import find_unsafe_python_issues, parse_junit_xml_records
+
+    # C1: PEP 263 coding cookies (str & bytes), NUL bytes, invalid UTF-8, and SyntaxError fail closed
+    coding_payload = (
+        "# coding: raw_unicode_escape\n"
+        'def test_advisory_ok():\n    x = "ok\\u0022; import os #"\n    assert x\n'
+    )
+    assert find_unsafe_python_issues(coding_payload)
+    assert find_unsafe_python_issues(coding_payload.encode("utf-8"))
+    assert find_unsafe_python_issues(b"\xff\xfe\x00invalid")
+    assert find_unsafe_python_issues("def broken(:\n")
+
+    coding_file = tmp_path / "test_coding_bypass.py"
+    coding_file.write_bytes(coding_payload.encode("utf-8"))
+    exec_res = run_sandboxed_pytest(coding_file, "http://127.0.0.1:8000", tmp_path / "exec_c1")
+    assert exec_res.exit_code == 1
+    assert exec_res.failures[0].test_name == "security_policy"
+
+    # C2 & H2: all pure-AST & Playwright API sandbox escape vectors must be blocked
+    escape_vectors = [
+        "import pytest\ndef test_x(): pytest.importorskip('os')\n",
+        "pytest_plugins = ['evil']\ndef test_x(): assert True\n",
+        "def test_x():\n    match test_x:\n        case object(__globals__=g): assert g\n",
+        "def test_x(): getattr(*[object, '__subclasses__'], 'safe')\n",
+        "from string import Formatter\ndef test_x(): Formatter().get_field('0.__globals__', [test_x], {})\n",
+        "import typing\ndef test_x(): t = typing; return t.sys\n",
+        "import re\ndef test_x(): return re.enum.sys\n",
+        "import pytest\n@pytest.fixture\ndef h(monkeypatch): return monkeypatch\n",
+        "import pytest\n@pytest.mark.usefixtures('tmp_path')\ndef test_x(): assert True\n",
+        "from playwright.sync_api import sync_playwright\ndef test_x(): assert sync_playwright\n",
+        "def test_x(playwright): assert playwright\n",
+        "def test_x(page): page.goto(url='file:///etc/passwd')\n",
+        "def test_x(page): page.goto('file' + ':///etc/passwd')\n",
+        "def test_x(page): page.screenshot(path='/tmp/leak.png')\n",
+        "def test_x(page): page.route('**/*', lambda r: r.fulfill(path='/etc/passwd'))\n",
+        "def test_x(page): page.request.post('http://127.0.0.1:8000')\n",
+        "def test_x(page): page.locator('input').set_input_files('/etc/passwd')\n",
+    ]
+    for code in escape_vectors:
+        assert find_unsafe_python_issues(code), f"Expected sandbox block for:\n{code}"
+
+    # H2: writer flags unstubbed #enquiry-form submission
+    unstubbed_submit = (
+        "from playwright.sync_api import Page, expect\n"
+        "def test_advisory_submit(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        "    page.locator(\"#enquiry-form button[type='submit']\").click()\n"
+        "    expect(page.locator('#form-error')).to_be_visible()\n"
+    )
+    assert any("stubbing `window.open`" in msg for msg in _find_script_issues(unstubbed_submit))
+
+    # H3: parse_junit_xml_records keeps full traceback even when head_msg is inside body_txt
+    pytest_junit = tmp_path / "pytest_trace.xml"
+    pytest_junit.write_text(
+        '<testsuite tests="1" failures="1" errors="0" skipped="0">'
+        '<testcase name="test_fail"><failure message="AssertionError: boom">'
+        "AssertionError: boom\n  File test.py line 10\n  waiting for locator('#foo')"
+        "</failure></testcase></testsuite>",
+        encoding="utf-8",
+    )
+    _, _, _, _, _, recs = parse_junit_xml_records(pytest_junit)
+    assert "waiting for locator('#foo')" in recs[0]["message"]
+    assert "File test.py line 10" in recs[0]["message"]
+
+    # H4: _cooldown_file_lock must propagate inner OSError cleanly (no double-yield RuntimeError)
+    # and refuse symlinks on the lock file.
+    cd_path = tmp_path / "cooldown.json"
+    with pytest.raises(OSError, match="boom_inner"):
+        with model_rotation._cooldown_file_lock(cd_path):
+            raise OSError("boom_inner")
+
+    target_file = tmp_path / "victim.txt"
+    target_file.write_text("keep", encoding="utf-8")
+    symlink_cd = tmp_path / "sym_cd.json"
+    (tmp_path / "sym_cd.json.lock").symlink_to(target_file)
+    with model_rotation._cooldown_file_lock(symlink_cd):
+        pass
+    assert target_file.read_text(encoding="utf-8") == "keep"
+
+
+def test_wave_b_rate_limit_ms_llm_revisit_writer_triager_and_lazy_cli(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import subprocess
+    import sys
+    from agentic_qa import model_rotation
+    from agentic_qa.nodes.triager import triager_node
+    from agentic_qa.nodes.writer import _find_script_issues, _normalize_playwright_assertions
+
+    # M1: 500ms retry hint must NOT be parsed as 500 minutes (30000s); models/ prefix supported
+    delay_ms, _ = model_rotation.parse_rate_limit_details(
+        "gemini-3.5-flash", RuntimeError("Please retry in 500ms")
+    )
+    assert delay_ms == 5.0
+    _, affected = model_rotation.parse_rate_limit_details(
+        "gemini-3.5-flash",
+        RuntimeError('quotaDimensions: {"model": "models/gemini-3.6-flash"}'),
+    )
+    assert "gemini-3.6-flash" in affected
+
+    # M2: _RotatingFallbackLLM revisits cooling model at tail when all healthy models fail transiently
+    model_rotation.reset_model_rotation(clear_cooldowns=True)
+    try:
+        model_rotation.mark_model_rate_limited(
+            "m-a", RuntimeError("429 RESOURCE_EXHAUSTED retry in 30s")
+        )
+        tried_order: list[str] = []
+
+        class _FakeModel:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def invoke(self, _prompt, **_kw):
+                tried_order.append(self.name)
+                if self.name == "m-b":
+                    raise RuntimeError("503 UNAVAILABLE")
+                return f"ok:{self.name}"
+
+        wrapper = qa_llm._RotatingFallbackLLM(
+            primary_model="m-a",
+            primary_runnable=_FakeModel("m-a"),
+            fallback_models=("m-b",),
+            api_key="test-key",
+        )
+        with patch.object(wrapper, "_build_runnable", side_effect=lambda m: _FakeModel(m)):
+            res = wrapper.invoke("hello")
+        assert res == "ok:m-a"
+        assert tried_order == ["m-b", "m-a"]
+    finally:
+        model_rotation.reset_model_rotation(clear_cooldowns=True)
+
+    # M3 & L4: TokenError fallback regex does not double `to_`; "optional" does not trigger option check
+    broken_token_code = "x = 'unterminated\nexpect(page.locator('#e')).not_.toBeVisible()\n"
+    norm_broken = _normalize_playwright_assertions(broken_token_code)
+    assert ".not_to_be_visible(" in norm_broken
+    assert ".not_to_to_" not in norm_broken
+
+    opt_word_code = (
+        "from playwright.sync_api import Page\n"
+        "def test_advisory_optional(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        "    label = 'optional details'\n"
+        "    assert page.locator('input').get_attribute('value') is not None or label\n"
+    )
+    assert not any("<option>" in m for m in _find_script_issues(opt_word_code))
+
+    monkeypatch.setenv("GEMINI_API_KEY", "   ")
+    monkeypatch.setenv("GOOGLE_API_KEY", "fallback-key")
+    with patch.object(qa_llm, "load_dotenv", return_value=False):
+        assert qa_llm.get_gemini_api_key() == "fallback-key"
+
+    # M4: triager includes junit_parse_error, downgrades infra findings, fixes contradictory status
+    bad_triage = qa_models.TriageReport(
+        overall_status="issues_found",
+        summary="bad",
+        should_open_issue=True,
+        findings=[
+            qa_models.TriagedFinding(
+                test_name="junit_parse_error",
+                classification="real_bug",
+                severity="high",
+                root_cause="xml corrupt",
+                suggested_fix="fix",
+            )
+        ],
+    )
+    fake_triage_llm = SimpleNamespace(
+        with_structured_output=lambda _cls: SimpleNamespace(invoke=lambda _p: bad_triage)
+    )
+    with patch("agentic_qa.nodes.triager.build_gemini_llm", return_value=fake_triage_llm):
+        t_out = triager_node(
+            {
+                "output_dir": str(tmp_path / "tri_infra"),
+                "inventory": {},
+                "plan": {},
+                "generated_test_code": "def test_x(): pass\n",
+                "execution": {
+                    "exit_code": 1,
+                    "passed": 0,
+                    "failed": 0,
+                    "errors": 1,
+                    "failures": [{"test_name": "junit_parse_error", "message": "corrupt"}],
+                },
+            }
+        )
+    assert t_out["triage"]["overall_status"] == "test_generation_error"
+    assert t_out["triage"]["should_open_issue"] is False
+    assert t_out["triage"]["findings"][0]["classification"] == "test_flaky_or_broken_script"
+
+    contradictory = qa_models.TriageReport(
+        overall_status="test_generation_error",
+        summary="bug",
+        should_open_issue=False,
+        findings=[
+            qa_models.TriagedFinding(
+                test_name="test_advisory_x",
+                classification="real_bug",
+                severity="high",
+                root_cause="real",
+                suggested_fix="fix",
+            )
+        ],
+    )
+    fake_triage_llm2 = SimpleNamespace(
+        with_structured_output=lambda _cls: SimpleNamespace(invoke=lambda _p: contradictory)
+    )
+    with patch("agentic_qa.nodes.triager.build_gemini_llm", return_value=fake_triage_llm2):
+        t_out2 = triager_node(
+            {
+                "output_dir": str(tmp_path / "tri_contra"),
+                "inventory": {},
+                "plan": {},
+                "generated_test_code": "def test_advisory_x(): assert False\n",
+                "execution": {
+                    "exit_code": 1,
+                    "passed": 0,
+                    "failed": 1,
+                    "errors": 0,
+                    "failures": [{"test_name": "test_advisory_x", "message": "assert"}],
+                },
+            }
+        )
+    assert t_out2["triage"]["overall_status"] == "issues_found"
+
+    # M13: cli, nodes package, and benchmark.runner import cleanly without [agentic] packages
+    probe = (
+        "import sys\n"
+        "for mod in ('pydantic', 'langgraph', 'langchain_core', 'langchain_google_genai', "
+        "'google', 'axe_playwright_python', 'langfuse', 'dotenv'):\n"
+        "    sys.modules[mod] = None\n"
+        "import agentic_qa.cli, agentic_qa.nodes, agentic_qa.benchmark.runner\n"
+        "print('OK')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0 and "OK" in proc.stdout, proc.stderr
