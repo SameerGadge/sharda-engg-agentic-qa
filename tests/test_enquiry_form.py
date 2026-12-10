@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, quote, urlparse
 
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.conftest import FirstPartyDiagnostics
+if TYPE_CHECKING:
+    from tests.conftest import FirstPartyDiagnostics
 
 
 WHATSAPP_NUMBER = "918975590977"

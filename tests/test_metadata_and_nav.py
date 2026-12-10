@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from playwright.sync_api import Page, expect
 
-from tests.conftest import FirstPartyDiagnostics
+if TYPE_CHECKING:
+    from tests.conftest import FirstPartyDiagnostics
 
 
 EXPECTED_TITLE = "Sharda Engineering Works, Nagpur | Machining and Auto Repair"
@@ -31,7 +34,10 @@ def _assert_no_horizontal_overflow(page: Page) -> None:
     )
 
 
-def test_title_meta_description_and_canonical(home_page: Page) -> None:
+def test_title_meta_description_and_canonical(
+    home_page: Page,
+    diagnostics: FirstPartyDiagnostics,
+) -> None:
     expect(home_page).to_have_title(EXPECTED_TITLE)
 
     meta_desc = home_page.locator('head meta[name="description"]')
@@ -44,6 +50,7 @@ def test_title_meta_description_and_canonical(home_page: Page) -> None:
     canonical = home_page.locator('head link[rel="canonical"]')
     expect(canonical).to_have_count(1)
     assert canonical.get_attribute("href") == EXPECTED_CANONICAL
+    diagnostics.assert_clean()
 
 
 def test_header_nav_and_all_hash_anchors_resolve(

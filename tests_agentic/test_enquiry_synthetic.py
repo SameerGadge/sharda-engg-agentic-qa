@@ -703,3 +703,91 @@ def test_show_prompt_seed_alignment_api_timeout_and_concurrent_history(
     saved = enquiry_tests.load_enquiry_history(hist_dir)
     assert len(saved) == 12
     assert {r["run_id"] for r in saved} == {f"t-{i}" for i in range(12)}
+
+
+def test_wave1_clamp_name_and_synthetic_failover_error_propagation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import google.genai as real_genai
+    from agentic_qa import model_rotation
+
+    # H5: _clamp_name_for_dom trims trailing separators on >60-char valid names
+    hyphen_cut = "A" * 59 + "-Patil"
+    clamped_h = enquiry_synthetic._clamp_name_for_dom(hyphen_cut)
+    assert clamped_h == "A" * 59
+    assert enquiry_synthetic.evaluate_expected_error(clamped_h, "9876543210") == ""
+
+    space_dot_cut = "A" * 58 + " .Patil"
+    clamped_sd = enquiry_synthetic._clamp_name_for_dom(space_dot_cut)
+    assert clamped_sd == "A" * 58
+    assert enquiry_synthetic.evaluate_expected_error(clamped_sd, "9876543210") == ""
+
+    # H4: 503 on m1 followed by shared-bucket 429 on m2 covering m3 re-raises the real API error
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_COOLDOWN_PATH", str(tmp_path / "cd.json"))
+    model_rotation.reset_model_rotation()
+
+    calls: list[str] = []
+
+    class _FakeInteractions:
+        def create(self, **kw):
+            m = kw["model"]
+            calls.append(m)
+            if m == "gemini-3.5-flash-lite":
+                raise RuntimeError("503 UNAVAILABLE")
+            raise RuntimeError(
+                "429 RESOURCE_EXHAUSTED {'quotaDimensions': {'model': 'gemini-3.6-flash'}, 'retryDelay': '120s'}"
+            )
+
+    class _FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.interactions = _FakeInteractions()
+
+    with patch.object(real_genai, "Client", _FakeClient):
+        with pytest.raises(RuntimeError, match="429 RESOURCE_EXHAUSTED"):
+            enquiry_synthetic.call_synthetic_model(
+                prompt="p",
+                model_name="gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash",
+            )
+    assert calls == ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+
+
+def test_wave3_script_js_browser_parity_with_python_mirror(tmp_path: Path) -> None:
+    """M15: Verify evaluate_expected_error() matches actual fixtures/script.js in Chromium."""
+    from agentic_qa.server import serve_fixtures
+
+    parity_cases = [
+        enquiry_tests.EnquiryTestCase("p-1", "Ramesh Patil", "9876543210", ""),
+        enquiry_tests.EnquiryTestCase("p-2", "रमेश पाटील", "+91 98765 43210", ""),
+        enquiry_tests.EnquiryTestCase("p-3", "डॉ. А. P. J. Kalam", "098230-12345", ""),
+        enquiry_tests.EnquiryTestCase("p-4", "தமிழ் அழகன்", "91(60000)00000", ""),
+        enquiry_tests.EnquiryTestCase("p-5", "   ", "9876543210", ""),
+        enquiry_tests.EnquiryTestCase("p-6", "Ramesh123", "9876543210", ""),
+        enquiry_tests.EnquiryTestCase("p-7", "Ramesh Patil", "5876543210", ""),
+        enquiry_tests.EnquiryTestCase("p-8", "Ramesh Patil", "   ", ""),
+        enquiry_tests.EnquiryTestCase("p-9", "=CMD|'/C calc'!A0", "9876543210", ""),
+        enquiry_tests.EnquiryTestCase("p-10", "A\u200bB", "9876543210", ""),
+        enquiry_tests.EnquiryTestCase("p-11", "S. K.", "9876543210", ""),
+        enquiry_tests.EnquiryTestCase("p-12", "Ramesh-Patil.", "9876543210", ""),
+    ]
+    labeled = [
+        enquiry_tests.EnquiryTestCase(
+            c.case_id,
+            c.name,
+            c.phone,
+            enquiry_synthetic.evaluate_expected_error(c.name, c.phone),
+        )
+        for c in parity_cases
+    ]
+    csv_path = tmp_path / "parity.csv"
+    enquiry_synthetic.write_enquiry_csv(labeled, csv_path)
+    with serve_fixtures("fixtures") as url:
+        payload = enquiry_tests.run_enquiry_csv(
+            csv_path,
+            url,
+            output_dir=tmp_path / "parity_out",
+            record_history=False,
+        )
+    assert payload["failed"] == 0, [r for r in payload["results"] if not r["passed"]]
+    assert payload["passed"] == len(labeled)

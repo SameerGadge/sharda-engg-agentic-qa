@@ -7,6 +7,7 @@ from axe_playwright_python.sync_playwright import Axe
 from playwright.sync_api import sync_playwright
 
 from agentic_qa.models import A11yReport, A11yViolation, QAState
+from agentic_qa.utils import atomic_write_text
 
 
 def run_axe_scan(
@@ -87,10 +88,6 @@ def a11y_node(state: QAState) -> QAState:
     out_dir = Path(state["output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     report_dict = report.model_dump()
-    (out_dir / "a11y_report.json").write_text(
-        json.dumps(report_dict, indent=2), encoding="utf-8"
-    )
-    (out_dir / "a11y_report.md").write_text(
-        _render_a11y_markdown(report), encoding="utf-8"
-    )
+    atomic_write_text(out_dir / "a11y_report.json", json.dumps(report_dict, indent=2))
+    atomic_write_text(out_dir / "a11y_report.md", _render_a11y_markdown(report))
     return {"a11y_report": report_dict}

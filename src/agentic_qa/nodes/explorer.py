@@ -15,8 +15,10 @@ from agentic_qa.models import (
     ViewportMetrics,
 )
 from agentic_qa.utils import (
+    atomic_write_text,
     is_first_party_url,
     record_first_party_console_error,
+    record_first_party_page_error,
     scroll_and_wait_for_images,
 )
 
@@ -57,7 +59,7 @@ def explore_site(
             )
             page.on(
                 "pageerror",
-                lambda err: console_errors.append(f"Uncaught pageerror: {err}"),
+                lambda err: record_first_party_page_error(err, base_url, console_errors),
             )
             page.on(
                 "requestfailed",
@@ -208,7 +210,5 @@ def explorer_node(state: QAState) -> QAState:
     out_dir = Path(state["output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     inventory_dict = inventory.model_dump()
-    (out_dir / "inventory.json").write_text(
-        json.dumps(inventory_dict, indent=2), encoding="utf-8"
-    )
+    atomic_write_text(out_dir / "inventory.json", json.dumps(inventory_dict, indent=2))
     return {"inventory": inventory_dict}

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import difflib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -19,7 +21,8 @@ from playwright.sync_api import sync_playwright
 from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import HealProposal, HealResult, QAState
 from agentic_qa.nodes.executor import run_sandboxed_pytest
-from agentic_qa.utils import find_unsafe_python_issues
+from agentic_qa.nodes.writer import _strip_code_fences
+from agentic_qa.utils import atomic_write_text, find_unsafe_python_issues
 
 
 HEALER_SYSTEM_PROMPT = """You are a senior QA Healer fixing selector drift in a failing pytest-playwright test file.
@@ -50,18 +53,66 @@ def _fetch_live_html_snapshot(
     return html[:32000]
 
 
-def _repo_relative_path(target_file: Path) -> Path:
-    resolved = target_file.resolve()
-    cwd = Path.cwd().resolve()
+def _git_repo_root(start_dir: Path | None = None) -> Path | None:
+    """Return the resolved git repository root, or None if not inside a git repo."""
     try:
-        return resolved.relative_to(cwd)
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(start_dir) if start_dir is not None else None,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    root = proc.stdout.strip()
+    return Path(root).resolve() if root else None
+
+
+def _repo_relative_path(target_file: Path, repo_root: Path | None = None) -> Path:
+    """Return *target_file* relative to the git repo root, or its resolved absolute path if outside."""
+    resolved = target_file.resolve()
+    root = repo_root.resolve() if repo_root is not None else (_git_repo_root() or Path.cwd().resolve())
+    try:
+        rel = resolved.relative_to(root)
     except ValueError:
-        return target_file
+        return resolved
+    if ".." in rel.parts:
+        return resolved
+    return rel
+
+
+def _build_git_unified_diff(
+    original_code: str,
+    candidate_code: str,
+    *,
+    rel_target: Path,
+) -> str:
+    """Build a unified diff valid for `git apply`, including EOF no-newline markers when needed."""
+    from_lines = original_code.splitlines(keepends=True)
+    to_lines = candidate_code.splitlines(keepends=True)
+    raw_diff = list(
+        difflib.unified_diff(
+            from_lines,
+            to_lines,
+            fromfile=f"a/{rel_target.as_posix()}",
+            tofile=f"b/{rel_target.as_posix()}",
+        )
+    )
+    fixed: list[str] = []
+    for line in raw_diff:
+        if line.endswith("\n"):
+            fixed.append(line)
+        else:
+            fixed.append(line + "\n\\ No newline at end of file\n")
+    return "".join(fixed)
 
 
 def _write_heal_summary(healer_dir: Path, result: HealResult) -> HealResult:
-    (healer_dir / "heal_summary.json").write_text(
-        json.dumps(result.model_dump(), indent=2), encoding="utf-8"
+    atomic_write_text(
+        healer_dir / "heal_summary.json",
+        json.dumps(result.model_dump(), indent=2),
     )
     return result
 
@@ -80,12 +131,13 @@ def _replace_selector_in_strings(code: str, old_selector: str, new_selector: str
     fstring_end_type = getattr(tokenize, "FSTRING_END", None)
 
     edits: list[tuple[tokenize.TokenInfo, str]] = []
-    fstring_quote_stack: list[str] = []
+    fstring_quote_stack: list[tuple[str, bool]] = []
 
     for tok in tokens:
         if fstring_start_type is not None and tok.type == fstring_start_type:
-            quote = tok.string.lstrip("fFrRbBuU")
-            fstring_quote_stack.append(quote)
+            prefix = tok.string[: len(tok.string) - len(tok.string.lstrip("fFrRbBuU"))]
+            quote = tok.string[len(prefix) :]
+            fstring_quote_stack.append((quote, "r" in prefix.lower()))
             continue
         if fstring_end_type is not None and tok.type == fstring_end_type:
             if fstring_quote_stack:
@@ -115,9 +167,15 @@ def _replace_selector_in_strings(code: str, old_selector: str, new_selector: str
             and old_selector in tok.string
         ):
             safe_new = new_selector.replace("{", "{{").replace("}", "}}")
-            quote = fstring_quote_stack[-1] if fstring_quote_stack else ""
-            if quote and len(quote) == 1 and quote in safe_new:
-                safe_new = safe_new.replace(quote, f"\\{quote}")
+            quote, is_raw = fstring_quote_stack[-1] if fstring_quote_stack else ("", False)
+            if quote and quote in safe_new:
+                if is_raw:
+                    # Escaping quotes inside raw f-strings injects a literal backslash; skip safely.
+                    continue
+                if len(quote) == 1:
+                    safe_new = safe_new.replace(quote, f"\\{quote}")
+                else:
+                    safe_new = safe_new.replace(quote, f"\\{quote[0]}" + quote[1:])
             edits.append((tok, tok.string.replace(old_selector, safe_new)))
 
     if not edits:
@@ -182,53 +240,86 @@ def _count_skip_markers(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
         for sub in ast.walk(dec):
             if isinstance(sub, ast.Attribute) and sub.attr in _SKIP_DECORATOR_NAMES:
                 count += 1
+            elif isinstance(sub, ast.Name) and sub.id in _SKIP_DECORATOR_NAMES:
+                count += 1
     for sub in ast.walk(fn):
-        if (
-            isinstance(sub, ast.Call)
-            and isinstance(sub.func, ast.Attribute)
-            and sub.func.attr in {"skip", "xfail"}
-        ):
-            count += 1
+        if isinstance(sub, ast.Call):
+            if isinstance(sub.func, ast.Attribute) and sub.func.attr in {"skip", "xfail"}:
+                count += 1
+            elif isinstance(sub.func, ast.Name) and sub.func.id in {"skip", "xfail"}:
+                count += 1
     return count
+
+
+def _count_module_pytestmark_skips(tree: ast.Module) -> int:
+    count = 0
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "pytestmark" for t in stmt.targets
+        ):
+            for sub in ast.walk(stmt.value):
+                if isinstance(sub, ast.Attribute) and sub.attr in _SKIP_DECORATOR_NAMES:
+                    count += 1
+                elif isinstance(sub, ast.Name) and sub.id in _SKIP_DECORATOR_NAMES:
+                    count += 1
+    return count
+
+
+def _collect_test_functions(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    found: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            found[node.name] = node
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            for member in node.body:
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name.startswith("test_"):
+                    found[f"{node.name}.{member.name}"] = member
+    return found
 
 
 def _validate_healed_code_integrity(original_code: str, candidate_code: str) -> list[str]:
     """Ensure healed code preserves all original tests/assertions and adds no unsafe primitives."""
     try:
-        orig_tree = ast.parse(original_code)
-    except SyntaxError:
-        return []
-    try:
         cand_tree = ast.parse(candidate_code)
     except SyntaxError as exc:
         return [f"Healer produced invalid Python syntax: {exc}"]
 
+    orig_tree: ast.Module | None
+    try:
+        orig_tree = ast.parse(original_code)
+    except SyntaxError:
+        orig_tree = None
+
     issues: list[str] = []
 
-    orig_imports = _collect_imported_modules(orig_tree)
+    orig_imports = _collect_imported_modules(orig_tree) if orig_tree is not None else frozenset()
 
     def _strip_lineno(msg: str) -> str:
         return re.sub(r"^Line \d+: ", "", msg)
 
-    orig_unsafe = {
-        _strip_lineno(msg)
-        for msg in find_unsafe_python_issues(original_code, extra_allowed_imports=orig_imports)
-    }
-    cand_unsafe = find_unsafe_python_issues(candidate_code, extra_allowed_imports=orig_imports)
-    for item in cand_unsafe:
-        if _strip_lineno(item) not in orig_unsafe:
+    orig_unsafe = (
+        Counter(
+            _strip_lineno(msg)
+            for msg in find_unsafe_python_issues(original_code, extra_allowed_imports=orig_imports)
+        )
+        if orig_tree is not None
+        else Counter()
+    )
+    cand_unsafe_counts: Counter[str] = Counter()
+    for item in find_unsafe_python_issues(candidate_code, extra_allowed_imports=orig_imports):
+        key = _strip_lineno(item)
+        cand_unsafe_counts[key] += 1
+        if cand_unsafe_counts[key] > orig_unsafe[key]:
             issues.append(f"Unsafe change rejected: {item}")
 
-    orig_tests: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
-        node.name: node
-        for node in orig_tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
-    }
-    cand_tests: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
-        node.name: node
-        for node in cand_tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
-    }
+    if orig_tree is None:
+        return issues
+
+    if _count_module_pytestmark_skips(cand_tree) > _count_module_pytestmark_skips(orig_tree):
+        issues.append("Healer added module-level pytestmark skip/xfail marker.")
+
+    orig_tests = _collect_test_functions(orig_tree)
+    cand_tests = _collect_test_functions(cand_tree)
 
     for test_name, orig_fn in orig_tests.items():
         if test_name not in cand_tests:
@@ -247,11 +338,21 @@ def _validate_healed_code_integrity(original_code: str, candidate_code: str) -> 
     return issues
 
 
-def _create_draft_pr(rel_target: Path, patch_text: str, pr_body_path: Path, title: str) -> str:
-    if rel_target.is_absolute():
+def _create_draft_pr(
+    rel_target: Path,
+    patch_text: str,
+    pr_body_path: Path,
+    title: str,
+    *,
+    repo_root: Path | None = None,
+) -> str:
+    if rel_target.is_absolute() or ".." in rel_target.parts:
         raise RuntimeError(
             f"Refusing to create Draft PR for file outside repository root: {rel_target}"
         )
+
+    git_root = repo_root.resolve() if repo_root is not None else _git_repo_root()
+    git_cwd = str(git_root) if git_root is not None else None
 
     clean_title = " ".join(str(title).splitlines()).strip()
     if not clean_title:
@@ -259,9 +360,11 @@ def _create_draft_pr(rel_target: Path, patch_text: str, pr_body_path: Path, titl
 
     status_proc = subprocess.run(
         ["git", "status", "--porcelain"],
+        cwd=git_cwd,
         check=True,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     if status_proc.stdout.strip():
         raise RuntimeError(
@@ -270,40 +373,69 @@ def _create_draft_pr(rel_target: Path, patch_text: str, pr_body_path: Path, titl
 
     orig_branch_proc = subprocess.run(
         ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=git_cwd,
         check=True,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     orig_ref = orig_branch_proc.stdout.strip()
     if orig_ref == "HEAD":
         orig_ref = subprocess.run(
             ["git", "rev-parse", "HEAD"],
+            cwd=git_cwd,
             check=True,
             capture_output=True,
             text=True,
+            timeout=30,
         ).stdout.strip()
 
-    branch = f"heal/selector-drift-{int(time.time())}"
-    subprocess.run(["git", "checkout", "-b", branch], check=True, capture_output=True, text=True)
+    branch = f"heal/selector-drift-{int(time.time())}-{os.getpid()}"
+    subprocess.run(
+        ["git", "checkout", "-b", branch],
+        cwd=git_cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     committed = False
     pushed = False
     try:
         subprocess.run(
             ["git", "apply", "-"],
+            cwd=git_cwd,
             input=patch_text,
             text=True,
             check=True,
             capture_output=True,
+            timeout=30,
         )
-        subprocess.run(["git", "add", rel_target.as_posix()], check=True, capture_output=True, text=True)
         subprocess.run(
-            ["git", "commit", "-m", clean_title],
+            ["git", "add", "--", rel_target.as_posix()],
+            cwd=git_cwd,
             check=True,
             capture_output=True,
             text=True,
+            timeout=30,
+        )
+        subprocess.run(
+            ["git", "commit", "-m", clean_title],
+            cwd=git_cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
         committed = True
-        subprocess.run(["git", "push", "-u", "origin", branch], check=True, capture_output=True, text=True)
+        subprocess.run(
+            ["git", "push", "-u", "origin", branch],
+            cwd=git_cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
         pushed = True
         proc = subprocess.run(
             [
@@ -314,21 +446,44 @@ def _create_draft_pr(rel_target: Path, patch_text: str, pr_body_path: Path, titl
                 "--title",
                 clean_title,
                 "--body-file",
-                str(pr_body_path),
+                str(pr_body_path.resolve()),
             ],
+            cwd=git_cwd,
             check=True,
             capture_output=True,
             text=True,
+            timeout=60,
         )
         return proc.stdout.strip()
     except Exception:
         if not committed:
-            subprocess.run(["git", "reset", "--hard", "HEAD"], check=False, capture_output=True, text=True)
+            subprocess.run(
+                ["git", "reset", "--hard", "HEAD"],
+                cwd=git_cwd,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
         raise
     finally:
-        subprocess.run(["git", "checkout", orig_ref], check=False, capture_output=True, text=True)
+        subprocess.run(
+            ["git", "checkout", orig_ref],
+            cwd=git_cwd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
         if not pushed:
-            subprocess.run(["git", "branch", "-D", branch], check=False, capture_output=True, text=True)
+            subprocess.run(
+                ["git", "branch", "-D", branch],
+                cwd=git_cwd,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
 
 
 def heal_test_file(
@@ -341,6 +496,8 @@ def heal_test_file(
     stream_output: bool = False,
     headed: bool = False,
     slow_mo: int = 0,
+    pytest_cwd: Path | None = None,
+    fast_timeout_ms: int | None = None,
 ) -> HealResult:
     """Attempt to heal selector drift in *target_file*, verify via sandboxed pytest, and emit patch."""
     healer_dir = output_dir / "healer"
@@ -359,6 +516,7 @@ def heal_test_file(
         )
 
     has_sibling_conftest = (target_file.parent / "conftest.py").is_file()
+    heal_env = {"QA_FAST_TIMEOUT_MS": str(fast_timeout_ms)} if fast_timeout_ms else None
     initial_exec = run_sandboxed_pytest(
         test_file=target_file,
         base_url=base_url,
@@ -369,6 +527,8 @@ def heal_test_file(
         headed=headed,
         slow_mo=slow_mo,
         enforce_ast_safety=False,
+        cwd=pytest_cwd,
+        extra_env=heal_env,
     )
     if (
         initial_exec.total > 0
@@ -423,7 +583,7 @@ def heal_test_file(
             candidate_code = replaced.rstrip() + "\n"
 
     if not candidate_code and proposal.updated_code.strip():
-        candidate_code = proposal.updated_code.rstrip() + "\n"
+        candidate_code = _strip_code_fences(proposal.updated_code).rstrip() + "\n"
 
     if not candidate_code:
         return _write_heal_summary(
@@ -473,6 +633,8 @@ def heal_test_file(
             headed=headed,
             slow_mo=slow_mo,
             enforce_ast_safety=False,
+            cwd=pytest_cwd,
+            extra_env=heal_env,
         )
     verified_passing = (
         after_exec.exit_code == 0
@@ -482,18 +644,11 @@ def heal_test_file(
         and after_exec.skipped == 0
     )
 
-    rel_target = _repo_relative_path(target_file)
-    patch_lines = list(
-        difflib.unified_diff(
-            original_code.splitlines(keepends=True),
-            candidate_code.splitlines(keepends=True),
-            fromfile=f"a/{rel_target.as_posix()}",
-            tofile=f"b/{rel_target.as_posix()}",
-        )
-    )
-    patch_text = "".join(patch_lines)
+    git_root = _git_repo_root()
+    rel_target = _repo_relative_path(target_file, repo_root=git_root)
+    patch_text = _build_git_unified_diff(original_code, candidate_code, rel_target=rel_target)
     patch_path = healer_dir / "heal.patch"
-    patch_path.write_text(patch_text, encoding="utf-8")
+    atomic_write_text(patch_path, patch_text)
 
     clean_old = " ".join(proposal.old_selector.splitlines()).strip()
     clean_new = " ".join(proposal.new_selector.splitlines()).strip()
@@ -509,13 +664,9 @@ def heal_test_file(
         f"#### Patch\n```diff\n{patch_text}\n```\n"
     )
     pr_body_path = healer_dir / "heal_pr_body.md"
-    pr_body_path.write_text(pr_body, encoding="utf-8")
+    atomic_write_text(pr_body_path, pr_body)
 
-    draft_pr_url: str | None = None
-    if create_draft_pr and verified_passing and patch_text.strip():
-        draft_pr_url = _create_draft_pr(rel_target, patch_text, pr_body_path, pr_title)
-
-    return _write_heal_summary(
+    result = _write_heal_summary(
         healer_dir,
         HealResult(
             attempted=True,
@@ -527,9 +678,18 @@ def heal_test_file(
             rationale=proposal.rationale,
             patch_path=str(patch_path),
             pr_body_path=str(pr_body_path),
-            draft_pr_url=draft_pr_url,
+            draft_pr_url=None,
         ),
     )
+
+    if create_draft_pr and verified_passing and patch_text.strip():
+        draft_pr_url = _create_draft_pr(rel_target, patch_text, pr_body_path, pr_title, repo_root=git_root)
+        result = _write_heal_summary(
+            healer_dir,
+            result.model_copy(update={"draft_pr_url": draft_pr_url}),
+        )
+
+    return result
 
 
 def healer_node(state: QAState) -> QAState:

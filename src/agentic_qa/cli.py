@@ -7,6 +7,8 @@ from pathlib import Path
 import sys
 import time
 
+from urllib.parse import urlparse
+
 from agentic_qa.graph import build_phase2a_graph
 from agentic_qa.llm import ROTATION_MODELS
 from agentic_qa.nodes.explorer import explorer_node
@@ -240,6 +242,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     target_mode = "live" if args.live else (args.target or "fixtures")
+
+    if args.base_url:
+        parsed_base = urlparse(args.base_url)
+        if parsed_base.scheme.lower() not in {"http", "https"} or not parsed_base.hostname:
+            print(
+                f"Invalid --base-url {args.base_url!r}: must be an http:// or https:// URL with a hostname.",
+                file=sys.stderr,
+            )
+            return 2
 
     if args.base_url and not _is_local_url(args.base_url) and not args.allow_live_readonly:
         print(

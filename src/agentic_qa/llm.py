@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
+import threading
 from typing import Any
 
 from dotenv import load_dotenv
+from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from agentic_qa.model_rotation import (
@@ -58,8 +59,8 @@ def _create_chat_model(
     return ChatGoogleGenerativeAI(**kwargs)
 
 
-class _RotatingFallbackLLM:
-    """Thin ChatGoogleGenerativeAI wrapper that fails over across rotated models on 429/503."""
+class _RotatingFallbackLLM(Runnable[Any, Any]):
+    """Runnable wrapper around ChatGoogleGenerativeAI with automatic 429/503 failover."""
 
     def __init__(
         self,
@@ -72,19 +73,27 @@ class _RotatingFallbackLLM:
         structured_schema: Any = None,
         structured_kwargs: dict[str, Any] | None = None,
     ) -> None:
+        self._lock = threading.Lock()
         self._active_model = primary_model
         self._active_runnable = primary_runnable
-        self._fallback_models = fallback_models
+        self._model_pool: tuple[str, ...] = (
+            primary_model,
+            *(m for m in fallback_models if m != primary_model),
+        )
+        self._fallback_models = tuple(m for m in self._model_pool if m != primary_model)
         self._api_key = api_key
         self._temperature = temperature
         self._structured_schema = structured_schema
         self._structured_kwargs = dict(structured_kwargs or {})
 
     def with_structured_output(self, schema: Any, **kwargs: Any) -> _RotatingFallbackLLM:
+        with self._lock:
+            active_model = self._active_model
+            active_runnable = self._active_runnable
         return _RotatingFallbackLLM(
-            primary_model=self._active_model,
-            primary_runnable=self._active_runnable.with_structured_output(schema, **kwargs),
-            fallback_models=self._fallback_models,
+            primary_model=active_model,
+            primary_runnable=active_runnable.with_structured_output(schema, **kwargs),
+            fallback_models=tuple(m for m in self._model_pool if m != active_model),
             api_key=self._api_key,
             temperature=self._temperature,
             structured_schema=schema,
@@ -102,10 +111,20 @@ class _RotatingFallbackLLM:
             return chat.with_structured_output(self._structured_schema, **self._structured_kwargs)
         return chat
 
-    def invoke(self, input_data: Any, config: Any = None, **kwargs: Any) -> Any:
-        candidates: list[tuple[str, Any | None]] = [(self._active_model, self._active_runnable)]
-        for fb in self._fallback_models:
-            if fb != self._active_model:
+    def invoke(
+        self,
+        input: Any,
+        config: RunnableConfig | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        with self._lock:
+            active_model = self._active_model
+            active_runnable = self._active_runnable
+            pool = self._model_pool
+
+        candidates: list[tuple[str, Any | None]] = [(active_model, active_runnable)]
+        for fb in pool:
+            if fb != active_model:
                 candidates.append((fb, None))
 
         tried: set[str] = set()
@@ -117,8 +136,8 @@ class _RotatingFallbackLLM:
                 continue
             if idx > 0 and model_name in skipped_same_bucket:
                 continue
-            if idx > 0 and is_model_cooling_down(model_name):
-                # Skip cooling-down models whenever a healthy fallback still exists ahead.
+            if is_model_cooling_down(model_name):
+                # Skip cooling-down models (including active model) whenever a healthy fallback exists ahead.
                 remaining = [
                     m for m, _ in candidates[idx + 1 :] if m not in tried and m not in skipped_same_bucket
                 ]
@@ -129,12 +148,13 @@ class _RotatingFallbackLLM:
             runnable = prebuilt if prebuilt is not None else self._build_runnable(model_name)
             try:
                 if config is not None:
-                    result = runnable.invoke(input_data, config=config, **kwargs)
+                    result = runnable.invoke(input, config=config, **kwargs)
                 else:
-                    result = runnable.invoke(input_data, **kwargs)
-                if model_name != self._active_model:
-                    self._active_model = model_name
-                    self._active_runnable = runnable
+                    result = runnable.invoke(input, **kwargs)
+                with self._lock:
+                    if model_name != self._active_model:
+                        self._active_model = model_name
+                        self._active_runnable = runnable
                 return result
             except Exception as exc:
                 last_exc = exc
@@ -161,12 +181,12 @@ class _RotatingFallbackLLM:
                     )
                 if next_healthy is not None:
                     cooldown_note = f" (cooldown ~{int(delay_sec)}s)" if delay_sec > 0 else ""
-                    msg = (
-                        f"[llm] Model '{model_name}' failed with rate-limit/transient error"
-                        f"{cooldown_note}; failing over to '{next_healthy}'."
+                    logger.warning(
+                        "[llm] Model '%s' failed with rate-limit/transient error%s; failing over to '%s'.",
+                        model_name,
+                        cooldown_note,
+                        next_healthy,
                     )
-                    logger.warning(msg)
-                    print(msg, file=sys.stderr, flush=True)
                     continue
                 raise
 

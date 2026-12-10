@@ -29,6 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true
+    outputs:
+      has_summary: ${{ steps.check-summary.outputs.has_summary }}
     permissions:
       contents: read
 
@@ -76,6 +78,16 @@ jobs:
             --output-dir artifacts/phase2b \
             --model "${INPUT_MODEL:-gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite}"
 
+      - name: Check advisory summary artifacts
+        id: check-summary
+        if: always()
+        run: |
+          if [ -f artifacts/phase2a/summary.json ] && [ -f artifacts/phase2a/issue_draft.md ]; then
+            echo "has_summary=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_summary=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Upload Phase 2 artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -90,8 +102,9 @@ jobs:
   report-advisory-issue:
     name: Publish Advisory GitHub Issue (if recommended)
     needs: agentic-generate-and-run
-    if: always() && needs.agentic-generate-and-run.result == 'success'
+    if: always() && needs.agentic-generate-and-run.outputs.has_summary == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
       issues: write
@@ -108,13 +121,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
-          if [ ! -f artifacts/phase2a/summary.json ]; then
-            echo "No summary.json produced; skipping."
+          if [ ! -f artifacts/phase2a/summary.json ] || [ ! -f artifacts/phase2a/issue_draft.md ]; then
+            echo "No summary.json / issue_draft.md produced; skipping."
             exit 0
           fi
           SHOULD_OPEN=$(python3 -c 'import json; print(json.load(open("artifacts/phase2a/summary.json")).get("should_open_issue", False))')
           if [ "$SHOULD_OPEN" = "True" ]; then
-            TITLE=$(python3 -c 'import json; print((json.load(open("artifacts/phase2a/summary.json")).get("issue_title") or "[Advisory QA] Issues detected").strip())')
+            TITLE=$(python3 -c 'import json; raw = str(json.load(open("artifacts/phase2a/summary.json")).get("issue_title") or "[Advisory QA] Issues detected"); print(" ".join(raw.splitlines()).strip() or "[Advisory QA] Issues detected")')
             gh issue create --repo "$GITHUB_REPO" --title "$TITLE" --body-file artifacts/phase2a/issue_draft.md
           else
             echo "Triage status healthy / no issue recommended."

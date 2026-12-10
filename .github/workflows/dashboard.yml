@@ -38,6 +38,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
         run: |
@@ -81,6 +82,10 @@ jobs:
     needs: build-dashboard
     if: ${{ inputs.deploy_pages }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

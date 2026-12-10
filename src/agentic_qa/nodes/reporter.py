@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 
 from agentic_qa.models import ExecutionResult, QAState, TestPlan, TriageReport
+from agentic_qa.utils import atomic_write_text
 
 
 def render_report_markdown(
@@ -53,10 +54,11 @@ def render_issue_draft(
     execution: ExecutionResult,
     triage: TriageReport,
 ) -> tuple[str, str]:
-    title = (
+    raw_title = (
         triage.recommended_issue_title.strip()
         or f"[Advisory QA] {triage.overall_status}: {execution.passed}/{execution.total} passed"
     )
+    title = " ".join(raw_title.splitlines()).strip()
     body = triage.recommended_issue_body.strip()
     if not body:
         body = (
@@ -84,6 +86,7 @@ def _publish_github_issue(title: str, body_path: Path) -> str:
         capture_output=True,
         text=True,
         check=True,
+        timeout=60,
     )
     return proc.stdout.strip()
 
@@ -99,31 +102,32 @@ def reporter_node(state: QAState) -> QAState:
 
     report_md = render_report_markdown(state["base_url"], plan, execution, triage)
     report_path = out_dir / "report.md"
-    report_path.write_text(report_md, encoding="utf-8")
+    atomic_write_text(report_path, report_md)
 
     issue_title, issue_body = render_issue_draft(state["base_url"], execution, triage)
     issue_draft_path = out_dir / "issue_draft.md"
-    issue_draft_path.write_text(f"{issue_body.rstrip()}\n", encoding="utf-8")
-
-    issue_url: str | None = None
-    if state.get("publish_issue") and triage.should_open_issue:
-        issue_url = _publish_github_issue(issue_title, issue_draft_path)
+    atomic_write_text(issue_draft_path, f"{issue_body.rstrip()}\n")
 
     summary = {
         "base_url": state["base_url"],
         "overall_status": triage.overall_status,
         "should_open_issue": triage.should_open_issue,
         "issue_title": issue_title,
-        "issue_url": issue_url,
+        "issue_url": None,
         "total": execution.total,
         "passed": execution.passed,
         "failed": execution.failed,
         "errors": execution.errors,
         "duration_seconds": execution.duration_seconds,
     }
-    (out_dir / "summary.json").write_text(
-        json.dumps(summary, indent=2), encoding="utf-8"
-    )
+    # Persist summary.json before external `gh` publication so dashboard artifacts exist even if `gh` fails.
+    atomic_write_text(out_dir / "summary.json", json.dumps(summary, indent=2))
+
+    issue_url: str | None = None
+    if state.get("publish_issue") and triage.should_open_issue:
+        issue_url = _publish_github_issue(issue_title, issue_draft_path)
+        summary["issue_url"] = issue_url
+        atomic_write_text(out_dir / "summary.json", json.dumps(summary, indent=2))
 
     return {
         "report_path": str(report_path),

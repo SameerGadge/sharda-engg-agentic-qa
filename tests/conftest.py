@@ -5,6 +5,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 from typing import Iterator
@@ -67,6 +68,8 @@ def base_url(request: pytest.FixtureRequest) -> Iterator[str]:
         raise pytest.UsageError("Cannot combine --live with --target fixtures.")
     if (live_flag or target) and explicit_url:
         raise pytest.UsageError("Pass either --live/--target or --base-url, not both.")
+    if custom_fixtures and (live_flag or target == "live" or explicit_url):
+        raise pytest.UsageError("Cannot combine --fixtures-dir with --live, --target live, or --base-url.")
 
     if explicit_url:
         yield explicit_url.rstrip("/")
@@ -142,6 +145,16 @@ class FirstPartyDiagnostics:
         self.console_errors.append(f"{msg.text} ({location_url or 'unknown'})")
 
     def _on_page_error(self, error: Exception) -> None:
+        stack = str(getattr(error, "stack", "") or "")
+        text = f"{error}\n{stack}"
+        urls = re.findall(r"https?://[^\s)\"'<>]+", text)
+        if urls and not any(is_first_party_url(u, self.base_url) for u in urls):
+            return
+        if not urls and any(
+            host in text.lower()
+            for host in ("google.com", "gstatic.com", "googleapis.com", "cloudflare")
+        ):
+            return
         self.page_errors.append(str(error))
 
     def _on_request_failed(self, request: Request) -> None:
@@ -167,14 +180,26 @@ class FirstPartyDiagnostics:
 
 
 @pytest.fixture
-def page(page: Page) -> Page:
+def page(page: Page) -> Iterator[Page]:
     """Optionally tighten Playwright action/expect timeouts for local benchmark runs."""
     fast_ms = os.environ.get("QA_FAST_TIMEOUT_MS")
+    overridden = False
     if fast_ms:
-        ms = int(fast_ms)
+        try:
+            ms = int(fast_ms)
+        except ValueError as exc:
+            raise pytest.UsageError(f"Invalid QA_FAST_TIMEOUT_MS={fast_ms!r}: must be a positive integer.") from exc
+        if ms <= 0:
+            raise pytest.UsageError(f"Invalid QA_FAST_TIMEOUT_MS={fast_ms!r}: must be > 0.")
         page.set_default_timeout(ms)
+        page.set_default_navigation_timeout(max(ms, 15000))
         expect.set_options(timeout=ms)
-    return page
+        overridden = True
+    try:
+        yield page
+    finally:
+        if overridden:
+            expect.set_options(timeout=5000)
 
 
 @pytest.fixture

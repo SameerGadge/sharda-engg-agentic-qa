@@ -12,6 +12,7 @@ from agentic_qa.nodes import (
     personas_node,
     visual_reviewer_node,
 )
+from agentic_qa.utils import atomic_write_text
 
 
 def _route_after_visual(state: QAState) -> str:
@@ -62,7 +63,7 @@ def phase2b_reporter_node(state: QAState) -> QAState:
         lines.append(f"- `{heal['patch_path']}` / `{heal['pr_body_path']}`")
 
     report_path = out_dir / "phase2b_report.md"
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text(report_path, "\n".join(lines) + "\n")
 
     summary = {
         "base_url": state["base_url"],
@@ -73,9 +74,7 @@ def phase2b_reporter_node(state: QAState) -> QAState:
         "heal_verified_passing": bool(heal.get("verified_passing")),
         "heal_patch_path": heal.get("patch_path"),
     }
-    (out_dir / "phase2b_summary.json").write_text(
-        json.dumps(summary, indent=2), encoding="utf-8"
-    )
+    atomic_write_text(out_dir / "phase2b_summary.json", json.dumps(summary, indent=2))
     return {"phase2b_report_path": str(report_path)}
 
 

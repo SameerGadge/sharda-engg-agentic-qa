@@ -21,10 +21,14 @@ MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
 
 
 def _model_rates_usd_per_1m(model_name: str) -> tuple[float, float]:
-    normalized = model_name.strip().lower()
+    normalized = model_name.strip().lower().rsplit("/", 1)[-1]
     if normalized in MODEL_PRICING_USD_PER_1M:
         return MODEL_PRICING_USD_PER_1M[normalized]
-    for prefix, rates in MODEL_PRICING_USD_PER_1M.items():
+    for prefix, rates in sorted(
+        MODEL_PRICING_USD_PER_1M.items(),
+        key=lambda kv: len(kv[0]),
+        reverse=True,
+    ):
         if normalized.startswith(prefix):
             return rates
     return INPUT_USD_PER_1M, OUTPUT_USD_PER_1M
@@ -89,13 +93,13 @@ def langfuse_trace_scope(name: str, metadata: dict[str, Any] | None = None) -> I
     from langfuse.langchain import CallbackHandler
 
     client = Langfuse()
-    with client.start_as_current_observation(
-        as_type="span",
-        name=name,
-        metadata=metadata or {},
-    ):
-        handler = CallbackHandler()
-        try:
+    try:
+        with client.start_as_current_observation(
+            as_type="span",
+            name=name,
+            metadata=metadata or {},
+        ):
+            handler = CallbackHandler()
             yield client, handler
-        finally:
-            client.flush()
+    finally:
+        client.flush()

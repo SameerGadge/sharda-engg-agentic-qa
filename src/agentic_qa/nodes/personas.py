@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from playwright.sync_api import sync_playwright
 
 from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import PersonaResult, PersonasReport, QAState
-from agentic_qa.utils import record_first_party_console_error
+from agentic_qa.utils import (
+    atomic_write_text,
+    record_first_party_console_error,
+    record_first_party_page_error,
+)
 
+
+PERSONA_STEP_TIMEOUT_MS = 8000
 
 PERSONA_CONFIGS = [
     {
@@ -32,51 +39,65 @@ PERSONA_CONFIGS = [
 ]
 
 
-def _simulate_persona_journey(
-    base_url: str,
-    cfg: dict,
-    headed: bool = False,
-    slow_mo: int = 0,
-) -> dict:
-    """Execute a read-only browser journey for a persona (window.open stubbed)."""
+def _run_persona_in_browser(browser: Any, base_url: str, cfg: dict) -> dict:
     console_errors: list[str] = []
+    step_errors: list[str] = []
     vp = cfg["viewport"]
+    section_visible = False
+    section_text = ""
+    contact_text = ""
+    footer_text = ""
+    opened: list[Any] = []
 
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=not headed, slow_mo=slow_mo)
+    context = browser.new_context(viewport=vp)
+    try:
+        page = context.new_page()
+        page.set_default_timeout(PERSONA_STEP_TIMEOUT_MS)
+        page.add_init_script(
+            """
+            window.__openedWindows = [];
+            window.open = function(url, target, features) {
+                window.__openedWindows.push({ url, target, features });
+                return null;
+            };
+            """
+        )
+        page.on(
+            "console",
+            lambda msg: record_first_party_console_error(msg, base_url, console_errors),
+        )
+        page.on(
+            "pageerror",
+            lambda err: record_first_party_page_error(err, base_url, console_errors),
+        )
+
         try:
-            page = browser.new_page(viewport=vp)
-            page.add_init_script(
-                """
-                window.__openedWindows = [];
-                window.open = function(url, target, features) {
-                    window.__openedWindows.push({ url, target, features });
-                    return null;
-                };
-                """
-            )
-            page.on(
-                "console",
-                lambda msg: record_first_party_console_error(msg, base_url, console_errors),
-            )
-            page.on(
-                "pageerror",
-                lambda err: console_errors.append(f"Uncaught pageerror: {err}"),
-            )
-
             page.goto(base_url, wait_until="load")
+        except Exception as exc:
+            step_errors.append(f"Navigation to {base_url} failed: {exc}")
+            return {
+                "persona_id": cfg["persona_id"],
+                "persona_name": cfg["persona_name"],
+                "viewport": f"{vp['width']}x{vp['height']}",
+                "section_visible": False,
+                "section_excerpt": "",
+                "contact_excerpt": "",
+                "footer_excerpt": "",
+                "whatsapp_stub_captured": False,
+                "console_errors": console_errors,
+                "step_errors": step_errors,
+            }
 
-            # On mobile, verify hamburger menu opens to reach section
+        try:
             if vp["width"] <= 820:
                 page.locator("button.nav-toggle").click()
-                page.locator(f'#site-nav a[href="{cfg["nav_target"]}"]').click()
-            else:
-                page.locator(f'#site-nav a[href="{cfg["nav_target"]}"]').click()
-
+            page.locator(f'#site-nav a[href="{cfg["nav_target"]}"]').click()
             section_visible = page.locator(cfg["nav_target"]).is_visible()
             section_text = page.locator(cfg["nav_target"]).inner_text()[:800]
+        except Exception as exc:
+            step_errors.append(f"Navigation to {cfg['nav_target']} failed: {exc}")
 
-            # Jump to #contact and test enquiry form with window.open stubbed
+        try:
             form = page.locator("#enquiry-form")
             form.scroll_into_view_if_needed()
             form.locator('input[name="name"]').fill("Persona Check")
@@ -85,12 +106,20 @@ def _simulate_persona_journey(
             form.locator('select[name="service"]').select_option(label=cfg["service"])
             form.locator('textarea[name="details"]').fill(cfg["details"])
             form.locator('button[type="submit"]').click()
-
             opened = page.evaluate("() => window.__openedWindows || []")
+        except Exception as exc:
+            step_errors.append(f"Enquiry form submission failed: {exc}")
+
+        try:
             contact_text = page.locator("#contact").inner_text()[:700]
+        except Exception:
+            contact_text = ""
+        try:
             footer_text = page.locator("footer.site-footer").inner_text()[:300]
-        finally:
-            browser.close()
+        except Exception:
+            footer_text = ""
+    finally:
+        context.close()
 
     return {
         "persona_id": cfg["persona_id"],
@@ -102,7 +131,26 @@ def _simulate_persona_journey(
         "footer_excerpt": footer_text,
         "whatsapp_stub_captured": len(opened) == 1,
         "console_errors": console_errors,
+        "step_errors": step_errors,
     }
+
+
+def _simulate_persona_journey(
+    base_url: str,
+    cfg: dict,
+    headed: bool = False,
+    slow_mo: int = 0,
+    browser: Any = None,
+) -> dict:
+    """Execute a read-only browser journey for a persona (window.open stubbed)."""
+    if browser is not None:
+        return _run_persona_in_browser(browser, base_url, cfg)
+    with sync_playwright() as pw:
+        launched = pw.chromium.launch(headless=not headed, slow_mo=slow_mo)
+        try:
+            return _run_persona_in_browser(launched, base_url, cfg)
+        finally:
+            launched.close()
 
 
 def _render_personas_markdown(report: PersonasReport) -> str:
@@ -133,13 +181,36 @@ def personas_node(state: QAState) -> QAState:
     headed = bool(state.get("headed", False))
     slow_mo = int(state.get("slow_mo") or 0)
     results: list[PersonaResult] = []
-    for cfg in PERSONA_CONFIGS:
-        obs = _simulate_persona_journey(
-            state["base_url"],
-            cfg,
-            headed=headed,
-            slow_mo=slow_mo,
-        )
+    # Reuse a single Chromium browser when _simulate_persona_journey is not mocked out.
+    observations: list[dict] = []
+    if _simulate_persona_journey.__module__ == __name__:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=not headed, slow_mo=slow_mo)
+            try:
+                for cfg in PERSONA_CONFIGS:
+                    observations.append(
+                        _simulate_persona_journey(
+                            state["base_url"],
+                            cfg,
+                            headed=headed,
+                            slow_mo=slow_mo,
+                            browser=browser,
+                        )
+                    )
+            finally:
+                browser.close()
+    else:
+        for cfg in PERSONA_CONFIGS:
+            observations.append(
+                _simulate_persona_journey(
+                    state["base_url"],
+                    cfg,
+                    headed=headed,
+                    slow_mo=slow_mo,
+                )
+            )
+
+    for cfg, obs in zip(PERSONA_CONFIGS, observations):
         llm = build_gemini_llm(model_name=state.get("model_name"))
         structured_llm = llm.with_structured_output(PersonaResult)
         prompt = (
@@ -167,10 +238,6 @@ def personas_node(state: QAState) -> QAState:
 
     out_dir = Path(state["output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "personas_report.json").write_text(
-        json.dumps(report_dict, indent=2), encoding="utf-8"
-    )
-    (out_dir / "personas_report.md").write_text(
-        _render_personas_markdown(report), encoding="utf-8"
-    )
+    atomic_write_text(out_dir / "personas_report.json", json.dumps(report_dict, indent=2))
+    atomic_write_text(out_dir / "personas_report.md", _render_personas_markdown(report))
     return {"personas_report": report_dict}

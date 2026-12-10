@@ -188,6 +188,45 @@ def test_pytest_conftest_rejects_live_and_target_fixtures_conflict() -> None:
     assert proc.returncode != 0
     assert "Cannot combine --live with --target fixtures" in (proc.stdout + proc.stderr)
 
+    proc2 = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests/test_metadata_and_nav.py", "--live", "--fixtures-dir", "fixtures", "-k", "test_title"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode != 0
+    assert "Cannot combine --fixtures-dir" in (proc2.stdout + proc2.stderr)
+
+
+def test_wave2_pipeline_clears_stale_phase1_junit_and_iframe_pageerror_filter(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from agentic_qa.utils import record_first_party_page_error
+
+    art_dir = tmp_path / "art"
+    p1_junit = art_dir / "phase1" / "junit.xml"
+    p1_junit.parent.mkdir(parents=True, exist_ok=True)
+    p1_junit.write_text("<testsuite/>", encoding="utf-8")
+
+    pipeline.run_pipeline(
+        [pipeline.PipelineStage(name="Phase 1 (Deterministic Playwright)", command=["true"])],
+        artifacts_dir=art_dir,
+        runner=lambda _cmd: 1,
+    )
+    assert not p1_junit.exists()
+
+    sink: list[str] = []
+    record_first_party_page_error(
+        SimpleNamespace(stack="Error: map fail\n    at https://maps.google.com/api.js:1:2", __str__=lambda self: "Error: map fail"),
+        "https://sharda-engg.in",
+        sink,
+    )
+    record_first_party_page_error(
+        SimpleNamespace(stack="Error: site bug\n    at https://sharda-engg.in/script.js:10:2", __str__=lambda self: "Error: site bug"),
+        "https://sharda-engg.in",
+        sink,
+    )
+    assert len(sink) == 1 and "site bug" in sink[0]
+
 
 def test_build_pipeline_stages_forwards_custom_fixtures_to_phase1() -> None:
     stages = pipeline.build_pipeline_stages(

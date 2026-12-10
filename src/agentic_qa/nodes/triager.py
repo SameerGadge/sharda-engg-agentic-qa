@@ -5,6 +5,7 @@ from pathlib import Path
 
 from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import QAState, TriageReport
+from agentic_qa.utils import atomic_write_text
 
 TRIAGER_SYSTEM_PROMPT = """You are a senior QA Triage Engineer analyzing advisory Playwright test execution results.
 
@@ -34,9 +35,22 @@ def triager_node(state: QAState) -> QAState:
     if report is None:
         raise RuntimeError("Triager model returned no structured TriageReport.")
     exec_state = state["execution"]
-    if exec_state.get("exit_code") == 0 and exec_state.get("failed", 0) == 0 and exec_state.get("errors", 0) == 0:
+    failure_names = {
+        str(f.get("test_name") or "")
+        for f in (exec_state.get("failures") or [])
+        if isinstance(f, dict)
+    }
+    if (
+        exec_state.get("exit_code") == 0
+        and exec_state.get("failed", 0) == 0
+        and exec_state.get("errors", 0) == 0
+        and exec_state.get("passed", 0) > 0
+    ):
         report.overall_status = "healthy"
         report.findings = []
+        report.should_open_issue = False
+    elif failure_names and failure_names.issubset({"security_policy", "execution_timeout", "pytest_crash"}):
+        report.overall_status = "test_generation_error"
         report.should_open_issue = False
     else:
         has_actionable = any(
@@ -44,14 +58,13 @@ def triager_node(state: QAState) -> QAState:
         )
         if not has_actionable:
             report.should_open_issue = False
-        if report.overall_status == "healthy":
-            report.overall_status = "issues_found" if has_actionable else "test_generation_error"
+            report.overall_status = "test_generation_error"
+        elif report.overall_status == "healthy":
+            report.overall_status = "issues_found"
 
     report_dict = report.model_dump()
 
     out_dir = Path(state["output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "triage.json").write_text(
-        json.dumps(report_dict, indent=2), encoding="utf-8"
-    )
+    atomic_write_text(out_dir / "triage.json", json.dumps(report_dict, indent=2))
     return {"triage": report_dict}

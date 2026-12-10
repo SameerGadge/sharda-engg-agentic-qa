@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime
 import html
 import json
 from pathlib import Path
 import re
-from typing import Any
+import threading
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 from agentic_qa.utils import (
     IST,
@@ -15,6 +22,7 @@ from agentic_qa.utils import (
     format_target_label,
     parse_junit_xml_records,
     read_json_if_exists,
+    to_ist_timestamp,
 )
 
 
@@ -22,15 +30,7 @@ MAX_HISTORY_ENTRIES = 30
 
 
 def _to_ist_timestamp(raw: str) -> str:
-    """Convert a stored 'YYYY-MM-DD HH:MM UTC' timestamp to IST; pass others through."""
-    text = str(raw or "").strip()
-    if text.endswith(" UTC"):
-        try:
-            dt = datetime.strptime(text, "%Y-%m-%d %H:%M UTC").replace(tzinfo=timezone.utc)
-            return dt.astimezone(IST).strftime("%Y-%m-%d %H:%M IST")
-        except ValueError:
-            return text
-    return text
+    return to_ist_timestamp(raw)
 
 
 def _format_target_label(raw: Any, fallback: str = "n/a") -> str:
@@ -140,6 +140,8 @@ def build_dashboard_data(
         prev = _read_json_if_exists(previous_data_path) or {}
         if isinstance(prev.get("history"), list):
             for entry in prev["history"]:
+                if not isinstance(entry, dict):
+                    continue
                 normalized = dict(entry)
                 if normalized.get("timestamp"):
                     normalized["timestamp"] = _to_ist_timestamp(str(normalized["timestamp"]))
@@ -182,8 +184,31 @@ def build_dashboard_data(
     }
 
 
-def _pct(val: float | None) -> str:
-    return "n/a" if val is None else f"{val * 100:.1f}%"
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _pct(val: Any) -> str:
+    if val is None or isinstance(val, bool):
+        return "n/a"
+    try:
+        return f"{float(val) * 100:.1f}%"
+    except (TypeError, ValueError):
+        return "n/a"
 
 
 def _badge(text: str, tone: str = "neutral") -> str:
@@ -276,8 +301,13 @@ def _render_failure_details(
     )
 
 
-def render_dashboard_html(data: dict[str, Any]) -> str:
+def render_dashboard_html(
+    data: dict[str, Any],
+    *,
+    enquiry_lab_href: str = "enquiry_lab.html",
+) -> str:
     """Render a self-contained static HTML dashboard from *data*."""
+    safe_lab_href = html.escape(enquiry_lab_href, quote=True)
     p1 = data.get("phase1")
     p2a_sum = (data.get("phase2a") or {}).get("summary") or {}
     p2a_plan = (data.get("phase2a") or {}).get("plan") or {}
@@ -519,7 +549,16 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     # A11y violations list
     a11y_items_html = ""
     for v in a11y.get("violations") or []:
-        targets = ", ".join(f"<code>{html.escape(t)}</code>" for t in (v.get("targets") or []))
+        if not isinstance(v, dict):
+            continue
+        raw_targets = v.get("targets") or []
+        if not isinstance(raw_targets, list):
+            raw_targets = [raw_targets]
+        formatted_targets = [
+            " > ".join(str(part) for part in t) if isinstance(t, list) else str(t)
+            for t in raw_targets
+        ]
+        targets = ", ".join(f"<code>{html.escape(t)}</code>" for t in formatted_targets)
         a11y_items_html += (
             "<li>"
             f"<strong><code>{html.escape(str(v.get('id', '')))}</code></strong> "
@@ -534,6 +573,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     # Personas list
     persona_items_html = ""
     for r in personas.get("results") or []:
+        if not isinstance(r, dict):
+            continue
         persona_items_html += (
             "<li>"
             f"<strong>{html.escape(str(r.get('persona_name', '')))}</strong> "
@@ -553,6 +594,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
     )
     plan_items_html = ""
     for c in p2a_plan.get("cases") or []:
+        if not isinstance(c, dict):
+            continue
         plan_items_html += (
             "<li>"
             f"<code>{html.escape(str(c.get('id', '')))}</code> "
@@ -565,11 +608,14 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
 
     # Enquiry Form CSV Dataset results
     enq = data.get("enquiry_tests") or {}
-    enq_results = enq.get("results") or []
+    if not isinstance(enq, dict):
+        enq = {}
+    raw_enq_results = enq.get("results") or []
+    enq_results = [r for r in raw_enq_results if isinstance(r, dict)] if isinstance(raw_enq_results, list) else []
     if enq:
-        enq_total = int(enq.get("total", len(enq_results)))
-        enq_passed = int(enq.get("passed", 0))
-        enq_failed = int(enq.get("failed", max(0, enq_total - enq_passed)))
+        enq_total = _safe_int(enq.get("total"), len(enq_results))
+        enq_passed = _safe_int(enq.get("passed"), 0)
+        enq_failed = _safe_int(enq.get("failed"), max(0, enq_total - enq_passed))
         enq_badge = _badge(
             f"{enq_passed}/{enq_total} passed",
             "ok" if enq_total > 0 and enq_failed == 0 else ("bad" if enq_failed > 0 else "neutral"),
@@ -582,7 +628,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         )
     else:
         enq_badge = _badge("not run", "neutral")
-        enq_meta = "Run `agentic-enquiry-test run` or use `agentic-dashboard --serve` to test CSV datasets."
+        enq_meta = "Run `agentic-enquiry-test run` or launch `agentic-dashboard` to test CSV datasets."
 
     enq_rows_html = ""
     for r in enq_results:
@@ -592,16 +638,18 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         act_err = str(r.get("actual_error") or "")
         detail_txt = str(r.get("failure_reason") or "")
         if not detail_txt and r_passed:
-            detail_txt = "WhatsApp opened" if int(r.get("wa_opened_count") or 0) == 1 else "Validation matched"
+            detail_txt = "WhatsApp opened" if _safe_int(r.get("wa_opened_count"), 0) == 1 else "Validation matched"
+        exp_cell = html.escape(exp_err) if exp_err else '<span class="muted">valid submit</span>'
+        act_cell = html.escape(act_err) if act_err else '<span class="muted">—</span>'
         enq_rows_html += (
             f'<tr data-enq-status="{"pass" if r_passed else "fail"}">'
             f"<td><code>{html.escape(str(r.get('case_id', '')))}</code></td>"
             f"<td>{html.escape(str(r.get('name', '')))}</td>"
             f"<td><code>{html.escape(str(r.get('phone', '')))}</code></td>"
-            f"<td>{html.escape(exp_err) if exp_err else '<span class=\"muted\">valid submit</span>'}</td>"
-            f"<td>{html.escape(act_err) if act_err else '<span class=\"muted\">—</span>'}</td>"
+            f"<td>{exp_cell}</td>"
+            f"<td>{act_cell}</td>"
             f"<td>{status_badge}</td>"
-            f"<td class=\"small\">{html.escape(detail_txt)}</td>"
+            f'<td class="small">{html.escape(detail_txt)}</td>'
             "</tr>\n"
         )
     if not enq_rows_html:
@@ -1032,7 +1080,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       <div class="header-actions">
         {_badge('Phase 1–4A Static Report', 'neutral')}
         <button type="button" id="toggle-sections-btn" class="theme-btn no-print">Collapse all</button>
-        <a href="enquiry_lab.html" id="header-enquiry-lab-link" class="theme-btn no-print">Enquiry Lab ↗</a>
+        <a href="{safe_lab_href}" id="header-enquiry-lab-link" class="theme-btn no-print">Enquiry Lab ↗</a>
         <button type="button" id="theme-toggle-btn" class="theme-btn no-print" aria-pressed="false">Dark mode</button>
         <button type="button" id="save-pdf-btn" class="pdf-btn no-print">Save as PDF</button>
       </div>
@@ -1150,7 +1198,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       <div class="section-head">
         <h3>Enquiry Form CSV Dataset Tests <span id="enq-summary-badge">{enq_badge}</span></h3>
         <div class="filters no-print" role="group" aria-label="Enquiry Lab actions" style="margin:0;">
-          <a href="enquiry_lab.html" id="open-enquiry-lab-link" class="filter-btn">Open Enquiry Lab (Synthetic + History) ↗</a>
+          <a href="{safe_lab_href}" id="open-enquiry-lab-link" class="filter-btn">Open Enquiry Lab (Synthetic + History) ↗</a>
         </div>
       </div>
       <p class="small muted" id="enq-meta" style="margin: 0 0 10px;">{html.escape(enq_meta)}</p>
@@ -1161,7 +1209,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
           <input id="csv-file-input" class="enquiry-input" type="file" accept=".csv,text/csv">
           <a href="/api/enquiry/template" class="filter-btn" download="enquiry_template.csv">Download Template</a>
           <button type="button" id="csv-download-btn" class="filter-btn" hidden>Download Current CSV</button>
-          <a href="/api/enquiry/results.csv" id="csv-results-link" class="filter-btn" download="enquiry_results.csv">Download Results CSV</a>
+          <a href="/api/enquiry/results.csv" id="csv-results-link" class="filter-btn" download="enquiry_results.csv"{"" if enq_results else " hidden"}>Download Results CSV</a>
         </div>
         <div class="enquiry-controls">
           <label class="small" for="csv-target-select">Target:</label>
@@ -1279,8 +1327,17 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             var cat = card.getAttribute('data-category');
             card.style.display = (filter === 'all' || cat === filter) ? '' : 'none';
           }});
+          syncToggleAllFailsLabel();
         }});
       }});
+      var toggleAllBtn = document.getElementById('toggle-all-fails-btn');
+      function syncToggleAllFailsLabel() {{
+        if (!toggleAllBtn) return;
+        var anyClosed = Array.prototype.some.call(failCards, function (c) {{
+          return c.style.display !== 'none' && !c.open;
+        }});
+        toggleAllBtn.textContent = anyClosed ? 'Expand all' : 'Collapse all';
+      }}
       function syncPills(scen, isOpen) {{
         document.querySelectorAll('.fail-pill[data-scenario]').forEach(function (p) {{
           if (p.getAttribute('data-scenario') === scen) {{
@@ -1299,6 +1356,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
       failCards.forEach(function (card) {{
         card.addEventListener('toggle', function () {{
           syncPills(card.getAttribute('data-scenario'), card.open);
+          syncToggleAllFailsLabel();
         }});
       }});
       document.querySelectorAll('.fail-pill[data-scenario]').forEach(function (pill) {{
@@ -1348,7 +1406,6 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
           syncToggleSectionsLabel();
         }});
       }}
-      var toggleAllBtn = document.getElementById('toggle-all-fails-btn');
       if (toggleAllBtn) {{
         toggleAllBtn.addEventListener('click', function () {{
           var anyClosed = Array.prototype.some.call(failCards, function (c) {{
@@ -1360,8 +1417,9 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
               syncPills(c.getAttribute('data-scenario'), anyClosed);
             }}
           }});
-          toggleAllBtn.textContent = anyClosed ? 'Collapse all' : 'Expand all';
+          syncToggleAllFailsLabel();
         }});
+        syncToggleAllFailsLabel();
       }}
       var baseDocTitle = document.title;
       var reopenedForPrint = [];
@@ -1390,7 +1448,7 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         reopenedForPrint.forEach(function (d) {{ d.open = false; }});
         reopenedForPrint = [];
         document.title = baseDocTitle;
-        printPrepared = false;
+        setTimeout(function () {{ printPrepared = false; }}, 0);
       }}
       window.addEventListener('beforeprint', prepareForPrint);
       window.addEventListener('afterprint', restoreAfterPrint);
@@ -1461,6 +1519,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
         }}
         var enqResDetails = document.getElementById('enquiry-results-details');
         if (enqResDetails) enqResDetails.open = true;
+        var resLink = document.getElementById('csv-results-link');
+        if (resLink && payload.results.length) resLink.hidden = false;
         var tbody = document.getElementById('enquiry-csv-tbody');
         if (tbody) {{
           if (!payload.results.length) {{
@@ -1501,14 +1561,23 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             fileInput.addEventListener('change', function () {{
               var file = fileInput.files && fileInput.files[0];
               if (!file) return;
+              if (file.size > 2000000) {{
+                if (statusEl) statusEl.textContent = 'Error: CSV file exceeds 2 MB browser upload limit.';
+                fileInput.value = '';
+                return;
+              }}
               currentDatasetName = file.name || 'uploaded.csv';
               var reader = new FileReader();
+              reader.onerror = function () {{
+                if (statusEl) statusEl.textContent = 'Error: Could not read file ' + currentDatasetName;
+              }};
               reader.onload = function () {{
                 if (editor) editor.value = String(reader.result || '');
                 if (dlBtn) dlBtn.hidden = false;
                 if (statusEl) statusEl.textContent = 'Loaded ' + currentDatasetName;
               }};
               reader.readAsText(file);
+              fileInput.value = '';
             }});
           }}
           if (editor && dlBtn) {{
@@ -1589,6 +1658,25 @@ def export_dashboard_pdf(html_path: Path, pdf_path: Path) -> Path:
     return pdf_path
 
 
+_DASHBOARD_THREAD_LOCK = threading.Lock()
+
+
+@contextmanager
+def _dashboard_data_lock(output_dir: Path) -> Iterator[None]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = output_dir / ".dashboard_data.lock"
+    with _DASHBOARD_THREAD_LOCK:
+        if fcntl is None:
+            yield
+            return
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
 def generate_dashboard(
     artifacts_dir: Path,
     output_dir: Path,
@@ -1596,20 +1684,21 @@ def generate_dashboard(
     pdf_path: Path | None = None,
     *,
     append_history: bool = True,
+    enquiry_lab_href: str = "enquiry_lab.html",
 ) -> Path:
     """Build dashboard_data.json and index.html (and optional PDF) inside *output_dir*."""
     output_dir.mkdir(parents=True, exist_ok=True)
     data_path = output_dir / "dashboard_data.json"
-    data = build_dashboard_data(
-        artifacts_dir=artifacts_dir,
-        phase1_junit=phase1_junit,
-        previous_data_path=data_path,
-        append_history=append_history,
-    )
-    _atomic_write_text(data_path, json.dumps(data, indent=2, ensure_ascii=False))
-
     html_path = output_dir / "index.html"
-    _atomic_write_text(html_path, render_dashboard_html(data))
+    with _dashboard_data_lock(output_dir):
+        data = build_dashboard_data(
+            artifacts_dir=artifacts_dir,
+            phase1_junit=phase1_junit,
+            previous_data_path=data_path,
+            append_history=append_history,
+        )
+        _atomic_write_text(data_path, json.dumps(data, indent=2, ensure_ascii=False))
+        _atomic_write_text(html_path, render_dashboard_html(data, enquiry_lab_href=enquiry_lab_href))
 
     from agentic_qa.enquiry_dashboard import generate_enquiry_lab
 
@@ -1741,6 +1830,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             fixtures_dir=Path(args.fixtures),
             phase1_junit=phase1_junit,
+            skip_initial_build=(pdf_path is not None),
         )
 
     return serve_dashboards(

@@ -20,12 +20,13 @@ from agentic_qa.benchmark.mutations import (
 )
 from agentic_qa.graph import build_phase2a_graph
 from agentic_qa.llm import ROTATION_MODELS
+from agentic_qa.model_rotation import is_failover_error
 from agentic_qa.nodes.a11y import run_axe_scan
-from agentic_qa.nodes.executor import build_sandboxed_env
+from agentic_qa.nodes.executor import _run_pytest_subprocess, build_sandboxed_env
 from agentic_qa.nodes.healer import heal_test_file
 from agentic_qa.observability import langfuse_configured, langfuse_trace_scope, summarize_usage
 from agentic_qa.server import serve_fixtures
-from agentic_qa.utils import collect_agentic_failures, parse_junit_xml_records
+from agentic_qa.utils import atomic_write_text, collect_agentic_failures, parse_junit_xml_records
 
 
 def _resolve_repo_root() -> Path:
@@ -67,6 +68,7 @@ class ScenarioResult:
     output_tokens: int = 0
     total_tokens: int = 0
     estimated_paid_equivalent_usd: float = 0.0
+    tokens_by_model: dict[str, dict[str, int]] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
 
@@ -74,7 +76,8 @@ def _run_phase1_suite(
     base_url: str, junit_path: Path, pw_out: Path, timeout: int = 180
 ) -> tuple[int, int, int, list[dict[str, str]]]:
     junit_path.unlink(missing_ok=True)
-    tests_dir = _resolve_repo_root() / "tests"
+    repo_root = _resolve_repo_root()
+    tests_dir = repo_root / "tests"
     cmd = [
         sys.executable,
         "-m",
@@ -93,18 +96,15 @@ def _run_phase1_suite(
         "off",
     ]
     env = build_sandboxed_env()
-    env["QA_FAST_TIMEOUT_MS"] = "3000"
-    run_kwargs: dict[str, Any] = {
-        "env": env,
-        "capture_output": True,
-        "text": True,
-        "timeout": timeout,
-        "check": False,
-    }
-    if os.name == "posix":
-        run_kwargs["start_new_session"] = True
+    env.setdefault("QA_FAST_TIMEOUT_MS", "3000")
     try:
-        subprocess.run(cmd, **run_kwargs)
+        returncode, raw_stdout, raw_stderr = _run_pytest_subprocess(
+            cmd,
+            env=env,
+            cwd=repo_root if tests_dir.is_dir() else None,
+            stream_output=False,
+            timeout=timeout,
+        )
     except subprocess.TimeoutExpired:
         return (
             0,
@@ -118,13 +118,23 @@ def _run_phase1_suite(
             ],
         )
     total, passed, failed, errors, _skipped, failure_dicts = parse_junit_xml_records(junit_path)
+    if returncode != 0 and total == 0 and failed == 0 and errors == 0:
+        detail = (raw_stderr or raw_stdout or f"Phase 1 pytest exited with code {returncode}.").strip()
+        return (
+            0,
+            0,
+            1,
+            [{"test_name": "phase1_crash", "message": detail[-2000:]}],
+        )
     return total, passed, failed + errors, failure_dicts
 
 
 def _compute_summary(results: list[ScenarioResult], total_latency: float, lf_enabled: bool) -> dict[str, Any]:
     bugs = [r for r in results if r.category == "bug"]
     baselines = [r for r in results if r.category == "baseline"]
+    agentic_baselines = [r for r in baselines if r.agentic_ran]
     drifts = [r for r in results if r.category == "selector_drift"]
+    evaluated_drifts = [r for r in drifts if r.agentic_ran or r.heal_attempted]
 
     def _rate(num: int, den: int) -> float | None:
         return round(num / den, 4) if den > 0 else None
@@ -147,10 +157,11 @@ def _compute_summary(results: list[ScenarioResult], total_latency: float, lf_ena
             sum(1 for r in baselines if r.phase1_detected), len(baselines)
         ),
         "false_positive_rate_agentic": _rate(
-            sum(1 for r in baselines if r.agentic_detected), len(baselines)
+            sum(1 for r in agentic_baselines if r.agentic_detected), len(agentic_baselines)
         ),
         "healing_accuracy": _rate(
-            sum(1 for r in drifts if r.heal_healed and r.heal_verified_passing), len(drifts)
+            sum(1 for r in evaluated_drifts if r.heal_healed and r.heal_verified_passing),
+            len(evaluated_drifts),
         ),
         "input_tokens": total_in,
         "output_tokens": total_out,
@@ -216,6 +227,11 @@ def run_benchmark(
     scenario_filter: list[str] | None = None,
 ) -> dict[str, Any]:
     """Execute the Phase 3 bug-injection benchmark and emit JSON + Markdown reports."""
+    if not fixtures_dir.is_dir():
+        repo_fixtures = _resolve_repo_root() / fixtures_dir
+        if repo_fixtures.is_dir():
+            fixtures_dir = repo_fixtures
+
     output_dir.mkdir(parents=True, exist_ok=True)
     scenarios = [
         s for s in BENCHMARK_SCENARIOS if not scenario_filter or s.id in scenario_filter
@@ -286,6 +302,7 @@ def run_benchmark(
                     agentic_total = 0
                     agentic_detected = False
                     agentic_failures: list[dict[str, Any]] = []
+                    notes: list[str] = []
 
                     if compiled_graph is not None:
                         agentic_ran = True
@@ -304,48 +321,76 @@ def run_benchmark(
                                 )
                                 break
                             except Exception as exc:
-                                if attempt == 0 and any(code in str(exc) for code in ("503", "504", "429", "UNAVAILABLE", "DEADLINE_EXCEEDED")):
+                                if attempt == 0 and is_failover_error(exc):
                                     time.sleep(5)
                                     continue
-                                raise
-                        triage = state.get("triage") or {}
-                        execution = state.get("execution") or {}
-                        agentic_status = triage.get("overall_status")
-                        agentic_should_open_issue = bool(triage.get("should_open_issue"))
-                        agentic_passed = int(execution.get("passed", 0))
-                        agentic_total = int(execution.get("total", 0))
-                        agentic_detected = agentic_should_open_issue or any(
-                            f.get("classification") == "real_bug"
-                            for f in triage.get("findings", [])
-                        )
-                        agentic_failures = collect_agentic_failures(execution, triage)
+                                agentic_status = "error"
+                                notes.append(f"Phase 2A error: {type(exc).__name__}: {exc}")
+                                agentic_failures = [
+                                    {
+                                        "test_name": "phase2a_error",
+                                        "message": f"{type(exc).__name__}: {exc}"[:2000],
+                                    }
+                                ]
+                                state = None
+                                break
+                        if isinstance(state, dict):
+                            triage = state.get("triage") or {}
+                            execution = state.get("execution") or {}
+                            agentic_status = triage.get("overall_status")
+                            agentic_should_open_issue = bool(triage.get("should_open_issue"))
+                            agentic_passed = int(execution.get("passed", 0))
+                            agentic_total = int(execution.get("total", 0))
+                            agentic_detected = agentic_should_open_issue or any(
+                                f.get("classification") == "real_bug"
+                                for f in triage.get("findings", [])
+                            )
+                            agentic_failures = collect_agentic_failures(execution, triage)
 
                     # 4. Selector-drift Healer evaluation
                     heal_attempted = heal_healed = heal_verified = False
                     heal_old = heal_new = None
                     if scenario.category == "selector_drift" and scenario.heal_source_test and run_agentic:
+                        repo_root = _resolve_repo_root()
                         drift_dir = tmp_root_path / scenario.id
                         src_test = Path(scenario.heal_source_test)
                         if not src_test.is_file():
-                            src_test = _resolve_repo_root() / scenario.heal_source_test
+                            src_test = repo_root / scenario.heal_source_test
                         drift_test_copy = drift_dir / src_test.name
                         shutil.copy2(src_test, drift_test_copy)
                         src_conftest = src_test.parent / "conftest.py"
                         if src_conftest.is_file():
                             shutil.copy2(src_conftest, drift_dir / "conftest.py")
-                        heal_res = heal_test_file(
-                            target_file=drift_test_copy,
-                            base_url=base_url,
-                            output_dir=scen_out,
-                            model_name=model_name,
-                            create_draft_pr=False,
-                            callbacks=callbacks,
-                        )
-                        heal_attempted = heal_res.attempted
-                        heal_healed = heal_res.healed
-                        heal_verified = heal_res.verified_passing
-                        heal_old = heal_res.old_selector
-                        heal_new = heal_res.new_selector
+                        raw_fast = os.environ.get("QA_FAST_TIMEOUT_MS", "3000")
+                        try:
+                            heal_timeout_ms = max(500, int(raw_fast))
+                        except ValueError:
+                            heal_timeout_ms = 3000
+                        for attempt in range(2):
+                            try:
+                                heal_res = heal_test_file(
+                                    target_file=drift_test_copy,
+                                    base_url=base_url,
+                                    output_dir=scen_out,
+                                    model_name=model_name,
+                                    create_draft_pr=False,
+                                    callbacks=callbacks,
+                                    pytest_cwd=repo_root,
+                                    fast_timeout_ms=heal_timeout_ms,
+                                )
+                                heal_attempted = heal_res.attempted
+                                heal_healed = heal_res.healed
+                                heal_verified = heal_res.verified_passing
+                                heal_old = heal_res.old_selector
+                                heal_new = heal_res.new_selector
+                                break
+                            except Exception as exc:
+                                if attempt == 0 and is_failover_error(exc):
+                                    time.sleep(5)
+                                    continue
+                                heal_attempted = True
+                                notes.append(f"Healer error: {type(exc).__name__}: {exc}")
+                                break
 
                     tok = summarize_usage(usage_cb)
                     combined_detected = p1_detected or a11y_detected or agentic_detected
@@ -391,6 +436,8 @@ def run_benchmark(
                             output_tokens=tok.output_tokens,
                             total_tokens=tok.total_tokens,
                             estimated_paid_equivalent_usd=tok.estimated_paid_equivalent_usd,
+                            tokens_by_model=tok.by_model,
+                            notes=notes,
                         )
                     )
 
@@ -400,12 +447,8 @@ def run_benchmark(
         "summary": summary,
         "scenarios": [asdict(r) for r in results],
     }
-    (output_dir / "benchmark_results.json").write_text(
-        json.dumps(payload, indent=2), encoding="utf-8"
-    )
-    (output_dir / "benchmark_report.md").write_text(
-        _render_benchmark_markdown(summary, results), encoding="utf-8"
-    )
+    atomic_write_text(output_dir / "benchmark_results.json", json.dumps(payload, indent=2))
+    atomic_write_text(output_dir / "benchmark_report.md", _render_benchmark_markdown(summary, results))
     return payload
 
 

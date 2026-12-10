@@ -790,7 +790,7 @@ def test_m1_m4_m6_m8_rotation_url_writer_triager_and_failure_merge(
     assert "record.toDict()" in norm
     assert "get_obj().toString()" in norm
     assert "expect(page.locator('h1')).to_be_visible()" in norm
-    assert "expect(page.locator('h2')).not_.to_have_text('x')" in norm
+    assert "expect(page.locator('h2')).not_to_have_text('x')" in norm
 
     fenced = '```py\ndef test_advisory_doc():\n    """```nested```"""\n    assert 1 == 1\n```'
     stripped = _strip_code_fences(fenced)
@@ -851,7 +851,20 @@ def test_m1_m4_m6_m8_rotation_url_writer_triager_and_failure_merge(
             triager_node(
                 {
                     "output_dir": str(tmp_path / "triager_none"),
-                    "plan": {"target_url": "http://127.0.0.1:8000", "summary": "s", "cases": []},
+                    "plan": {
+                        "target_url": "http://127.0.0.1:8000",
+                        "summary": "s",
+                        "cases": [
+                            {
+                                "id": "c1",
+                                "title": "t",
+                                "category": "functional",
+                                "priority": "low",
+                                "steps": ["s"],
+                                "expected_outcome": "e",
+                            }
+                        ],
+                    },
                     "execution": {"exit_code": 0, "failed": 0, "errors": 0},
                     "generated_test_code": "def test_x(): pass",
                 }
@@ -1009,3 +1022,278 @@ def test_llm_failover_skips_shared_quota_bucket_and_persists_cooldown(
         with pytest.raises(ValueError, match="Invalid request payload"):
             qa_llm.build_gemini_llm().invoke("prompt")
     assert bad_calls == ["gemini-3.5-flash"]
+
+
+def test_wave1_ast_sandbox_and_playwright_not_rewrite() -> None:
+    from agentic_qa.nodes.writer import _find_script_issues, _normalize_playwright_assertions
+    from agentic_qa.utils import find_unsafe_python_issues
+
+    # C1: bypass vectors must all be caught
+    vectors = [
+        "f = open\nf('.env')",
+        "g = getattr\ng((), '__class__')",
+        "from dataclasses import sys\nsys.exit(0)",
+        "from typing import io",
+        "from collections import _sys",
+        "from json import codecs",
+        "import typing as t\nt.sys",
+        "x = (i for i in ()).gi_frame.f_builtins['__import__']('os')",
+        "x = ().__class__.__base__",
+        "import urllib as u\nu.request",
+        "def test_advisory_fs(tmp_path):\n    assert tmp_path",
+        "def test_advisory_file(page):\n    page.goto('file:///etc/passwd')",
+    ]
+    for code in vectors:
+        assert find_unsafe_python_issues(code), f"Expected unsafe issues for:\n{code}"
+
+    # Legitimate Playwright test with safe literal getattr and urllib.parse passes cleanly
+    safe_code = (
+        "from urllib.parse import urlparse, parse_qs\n"
+        "from playwright.sync_api import Page, expect\n"
+        "def test_advisory_safe(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='load')\n"
+        "    val = getattr(urlparse(base_url), 'scheme', 'http')\n"
+        "    assert val in {'http', 'https'}\n"
+        "    expect(page.locator('h1')).not_to_be_empty()\n"
+    )
+    assert find_unsafe_python_issues(safe_code) == []
+
+    # H8: .not_.toBeVisible() / .not_.to_be_visible() rewrite cleanly; raw .not_ flagged
+    rewritten = _normalize_playwright_assertions(
+        "expect(page.locator('#err')).not_.toBeVisible()\n"
+        "expect(page.locator('#ok')).not_.to_be_hidden()\n"
+    )
+    assert "expect(page.locator('#err')).not_to_be_visible()" in rewritten
+    assert "expect(page.locator('#ok')).not_to_be_hidden()" in rewritten
+    assert ".not_." not in rewritten
+    assert any(".not_" in msg for msg in _find_script_issues("expect(page.locator('#err')).not_.to_be_visible()\n"))
+
+
+def test_wave2_llm_runnable_rotation_writer_triager_and_reporter(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import pytest
+    from langchain_core.runnables import Runnable
+    from agentic_qa import model_rotation
+    from agentic_qa.nodes.writer import _strip_code_fences, writer_node
+
+    # H6 + M8: _RotatingFallbackLLM is a Runnable, keeps full pool, checks cooldown on active model,
+    # avoids false-positive ValidationError, and parses spaced retry delays
+    assert not model_rotation.is_failover_error(ValueError("phone 9876542910 invalid at line 503"))
+    assert not model_rotation.is_quota_rate_limit_error(ValueError("phone 9876542910 invalid"))
+    assert model_rotation.is_failover_error(TimeoutError())
+    d1, _ = model_rotation.parse_rate_limit_details("m1", RuntimeError("Please retry in 1m 30s"))
+    d2, _ = model_rotation.parse_rate_limit_details("m1", RuntimeError("Please retry in 2m"))
+    assert d1 == 90.0
+    assert d2 == 120.0
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "m1,m2")
+    monkeypatch.setenv("GEMINI_COOLDOWN_PATH", str(tmp_path / "cd2.json"))
+    model_rotation.reset_model_rotation()
+
+    # Soonest-expiry ordering when all models cooling
+    model_rotation.mark_model_rate_limited("m1", RuntimeError("429 retry in 10m"))
+    model_rotation.mark_model_rate_limited("m2", RuntimeError("429 retry in 30s"))
+    assert model_rotation.next_model_order("m1,m2") == ("m2", "m1")
+    assert model_rotation.next_model_order("m1,m2") == ("m2", "m1")
+
+    model_rotation.reset_model_rotation()
+    seen: list[str] = []
+
+    class _MockChat:
+        def __init__(self, **kw):
+            self.model = kw["model"]
+
+        def invoke(self, _inp, **_kw):
+            seen.append(self.model)
+            return SimpleNamespace(content=f"ok:{self.model}")
+
+    with (
+        patch.object(qa_llm, "load_dotenv", return_value=True),
+        patch.object(qa_llm, "ChatGoogleGenerativeAI", side_effect=lambda **kw: _MockChat(**kw)),
+    ):
+        llm = qa_llm.build_gemini_llm(model_name="m1,m2")
+        assert isinstance(llm, Runnable)
+        # External cooldown on m1 causes invoke on active m1 to skip directly to healthy m2
+        model_rotation.mark_model_rate_limited("m1", RuntimeError("429 RESOURCE_EXHAUSTED"))
+        out = llm.invoke("hello")
+        assert out.content == "ok:m2"
+        assert seen == ["m2"]
+
+    # M9: _strip_code_fences handles multiple code fences cleanly
+    multi = "Here is the test:\n```python\ndef test_a():\n    assert 1 == 1\n```\nRun with:\n```bash\npytest\n```"
+    assert _strip_code_fences(multi) == "def test_a():\n    assert 1 == 1\n"
+
+    # M9: writer_node rejects unsafe repair that introduces disallowed imports
+    soft_valid = (
+        "from playwright.sync_api import Page\n"
+        "def test_advisory_ok(page: Page, base_url: str) -> None:\n"
+        "    page.goto(base_url, wait_until='networkidle')\n"
+        "    assert True\n"
+    )
+    unsafe_repair = "import os\ndef test_advisory_ok():\n    assert os.getcwd()\n"
+    calls = iter([SimpleNamespace(content=soft_valid), SimpleNamespace(content=unsafe_repair)])
+    with patch("agentic_qa.nodes.writer.build_gemini_llm", return_value=SimpleNamespace(invoke=lambda _p: next(calls))):
+        w_out = writer_node(
+            {
+                "output_dir": str(tmp_path / "w_safe"),
+                "plan": {"target_url": "http://127.0.0.1:8000", "summary": "s", "cases": []},
+                "inventory": {},
+            }
+        )
+    assert "import os" not in w_out["generated_test_code"]
+
+    # M9: triager blocks issue on security_policy failure and does not mark 100%-skipped runs healthy
+    fake_bad = qa_models.TriageReport(
+        overall_status="issues_found",
+        summary="Oops",
+        findings=[
+            qa_models.TriagedFinding(
+                test_name="security_policy",
+                classification="real_bug",
+                severity="high",
+                root_cause="x",
+                suggested_fix="y",
+            )
+        ],
+        should_open_issue=True,
+    )
+    fake_triage_llm = SimpleNamespace(
+        with_structured_output=lambda _cls: SimpleNamespace(invoke=lambda _p, **_kw: fake_bad.model_copy())
+    )
+    with patch("agentic_qa.nodes.triager.build_gemini_llm", return_value=fake_triage_llm):
+        tr_sec = triager_node(
+            {
+                "output_dir": str(tmp_path / "tr_sec"),
+                "plan": {"target_url": "http://127.0.0.1:8000", "summary": "s", "cases": []},
+                "execution": {
+                    "exit_code": 1,
+                    "total": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "errors": 1,
+                    "failures": [{"test_name": "security_policy", "message": "blocked"}],
+                },
+                "generated_test_code": "import os",
+            }
+        )
+    assert tr_sec["triage"]["overall_status"] == "test_generation_error"
+    assert tr_sec["triage"]["should_open_issue"] is False
+
+    # M9: reporter persists summary.json BEFORE _publish_github_issue raises & collapses title newlines
+    with patch("agentic_qa.nodes.reporter._publish_github_issue", side_effect=RuntimeError("gh down")):
+        with pytest.raises(RuntimeError, match="gh down"):
+            reporter_node(
+                {
+                    "base_url": "http://127.0.0.1:8000",
+                    "output_dir": str(tmp_path / "rep_fail"),
+                    "publish_issue": True,
+                    "plan": {
+                        "target_url": "http://127.0.0.1:8000",
+                        "summary": "s",
+                        "cases": [
+                            {
+                                "id": "c1",
+                                "title": "t",
+                                "category": "functional",
+                                "priority": "low",
+                                "steps": ["s"],
+                                "expected_outcome": "e",
+                            }
+                        ],
+                    },
+                    "execution": {
+                        "exit_code": 1,
+                        "total": 1,
+                        "passed": 0,
+                        "failed": 1,
+                        "errors": 0,
+                        "skipped": 0,
+                        "duration_seconds": 0.2,
+                        "test_file_path": "t.py",
+                        "junit_xml_path": "j.xml",
+                        "stdout": "",
+                        "stderr": "",
+                    },
+                    "triage": {
+                        "overall_status": "issues_found",
+                        "summary": "Bug",
+                        "findings": [],
+                        "should_open_issue": True,
+                        "recommended_issue_title": "Line1\nLine2",
+                        "recommended_issue_body": "Details",
+                    },
+                }
+            )
+    saved_sum = json.loads((tmp_path / "rep_fail" / "summary.json").read_text(encoding="utf-8"))
+    assert saved_sum["issue_title"] == "Line1 Line2"
+
+    # M9: --allow-live-readonly still rejects non-http(s) schemes like file://
+    assert cli.main(["--base-url", "file:///etc/passwd", "--allow-live-readonly", "--explore-only"]) == 2
+
+
+def test_wave3_planner_node_missing_api_key_and_junit_traceback(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import pytest
+    from agentic_qa.nodes.planner import planner_node
+    from agentic_qa.utils import parse_junit_xml_records
+
+    # M15: planner_node writes test_plan.json + test_plan.md & guards None structured output
+    sample_plan = qa_models.TestPlan(
+        target_url="http://127.0.0.1:8000",
+        summary="Complementary checks",
+        cases=[
+            qa_models.TestCaseSpec(
+                id="tc-1",
+                title="Keyboard focus check",
+                category="accessibility",
+                priority="medium",
+                steps=["Tab through header links"],
+                expected_outcome="Focus remains visible",
+            )
+        ],
+    )
+    fake_llm = SimpleNamespace(
+        with_structured_output=lambda _cls: SimpleNamespace(invoke=lambda _p: sample_plan)
+    )
+    with patch("agentic_qa.nodes.planner.build_gemini_llm", return_value=fake_llm):
+        p_out = planner_node(
+            {
+                "output_dir": str(tmp_path / "plan_ok"),
+                "inventory": {"title": "Site"},
+            }
+        )
+    assert p_out["plan"]["cases"][0]["id"] == "tc-1"
+    assert (tmp_path / "plan_ok" / "test_plan.json").is_file()
+    assert (tmp_path / "plan_ok" / "test_plan.md").is_file()
+
+    none_llm = SimpleNamespace(
+        with_structured_output=lambda _cls: SimpleNamespace(invoke=lambda _p: None)
+    )
+    with patch("agentic_qa.nodes.planner.build_gemini_llm", return_value=none_llm):
+        with pytest.raises(RuntimeError, match="no structured TestPlan"):
+            planner_node({"output_dir": str(tmp_path / "plan_none"), "inventory": {}})
+
+    # M15: get_gemini_api_key raises clear RuntimeError when missing
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    with patch.object(qa_llm, "load_dotenv", return_value=False):
+        with pytest.raises(RuntimeError, match="Missing GEMINI_API_KEY"):
+            qa_llm.get_gemini_api_key()
+
+    # L2: parse_junit_xml_records preserves traceback body alongside message & tolerates bad ints
+    junit = tmp_path / "trace.xml"
+    junit.write_text(
+        '<testsuite tests="1" failures="bad" errors="0" skipped="0">'
+        '<testcase name="test_x"><failure message="AssertionError: bad">Traceback line 42</failure></testcase>'
+        "</testsuite>",
+        encoding="utf-8",
+    )
+    total, _passed, _failed, _errors, _skipped, records = parse_junit_xml_records(junit)
+    assert total == 1
+    assert "AssertionError: bad" in records[0]["message"]
+    assert "Traceback line 42" in records[0]["message"]

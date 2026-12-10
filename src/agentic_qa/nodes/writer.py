@@ -10,7 +10,7 @@ import tokenize
 
 from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import QAState
-from agentic_qa.utils import find_unsafe_python_issues
+from agentic_qa.utils import atomic_write_text, find_unsafe_python_issues
 
 WRITER_SYSTEM_PROMPT = """You are a senior Python SDET writing a standalone pytest-playwright test file.
 
@@ -168,9 +168,14 @@ def _normalize_playwright_imports(code: str) -> str:
     return _apply_token_edits(code, edits)
 
 
-def _is_expect_receiver(tokens: list[tokenize.TokenInfo], dot_idx: int) -> bool:
-    """Return True if the `.` at *dot_idx* directly chains off `expect(...)` or `expect(...).not_`."""
+def _expect_receiver_not_span(tokens: list[tokenize.TokenInfo], dot_idx: int) -> tuple[bool, int | None]:
+    """Check if the `.` at *dot_idx* chains off `expect(...)` or `expect(...).not_`.
+
+    Returns ``(is_expect, not_dot_idx)`` where *not_dot_idx* is the index of the `.`
+    preceding ``not_`` when the receiver is ``expect(...).not_``.
+    """
     pos = dot_idx - 1
+    not_dot_idx: int | None = None
     if (
         pos >= 2
         and tokens[pos].type == tokenize.NAME
@@ -178,9 +183,10 @@ def _is_expect_receiver(tokens: list[tokenize.TokenInfo], dot_idx: int) -> bool:
         and tokens[pos - 1].type == tokenize.OP
         and tokens[pos - 1].string == "."
     ):
+        not_dot_idx = pos - 1
         pos -= 2
     if pos < 1 or not (tokens[pos].type == tokenize.OP and tokens[pos].string == ")"):
-        return False
+        return False, None
     depth = 0
     while pos >= 0:
         tok = tokens[pos]
@@ -190,23 +196,38 @@ def _is_expect_receiver(tokens: list[tokenize.TokenInfo], dot_idx: int) -> bool:
             elif tok.string == "(":
                 depth -= 1
                 if depth == 0:
-                    return (
+                    is_expect = (
                         pos > 0
                         and tokens[pos - 1].type == tokenize.NAME
                         and tokens[pos - 1].string == "expect"
                     )
+                    return is_expect, (not_dot_idx if is_expect else None)
         pos -= 1
-    return False
+    return False, None
+
+
+def _is_expect_receiver(tokens: list[tokenize.TokenInfo], dot_idx: int) -> bool:
+    """Return True if the `.` at *dot_idx* directly chains off `expect(...)` or `expect(...).not_`."""
+    return _expect_receiver_not_span(tokens, dot_idx)[0]
 
 
 def _normalize_playwright_assertions(code: str) -> str:
-    """Rewrite camelCase or mixed-case Playwright expect() methods to snake_case without mutating strings."""
+    """Rewrite camelCase or `.not_.to*` Playwright expect() methods to valid Python snake_case."""
     try:
         raw_tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
     except tokenize.TokenError:
         lines = []
         for line in code.splitlines(keepends=True):
             if "expect(" in line:
+                line = re.sub(
+                    r"\.not_\.(to_?[A-Za-z0-9_]+)\(",
+                    lambda m: (
+                        f".not_{m.group(1)}("
+                        if m.group(1).startswith("to_")
+                        else f".not_{_to_snake_method('', m.group(1))}("
+                    ),
+                    line,
+                )
                 line = _PW_CAMEL_METHOD_RE.sub(
                     lambda m: f".{_to_snake_method(m.group(1) or '', m.group(2))}(",
                     line,
@@ -226,7 +247,7 @@ def _normalize_playwright_assertions(code: str) -> str:
     if not tokens:
         return code
 
-    edits: list[tuple[tokenize.TokenInfo, str]] = []
+    edits: list[tuple[tuple[int, int], tuple[int, int], str]] = []
     for idx in range(1, len(tokens) - 1):
         prev_tok, tok, next_tok = tokens[idx - 1], tokens[idx], tokens[idx + 1]
         if (
@@ -235,13 +256,45 @@ def _normalize_playwright_assertions(code: str) -> str:
             and prev_tok.string == "."
             and next_tok.type == tokenize.OP
             and next_tok.string == "("
-            and _is_expect_receiver(tokens, idx - 1)
         ):
+            is_expect, not_dot_idx = _expect_receiver_not_span(tokens, idx - 1)
+            if not is_expect:
+                continue
             match = _PW_TOKEN_METHOD_RE.match(tok.string)
-            if match:
-                edits.append((tok, _to_snake_method(match.group(1) or "", match.group(2))))
+            if not_dot_idx is not None:
+                # Playwright Python has no `.not_` attribute: rewrite `.not_.toBeVisible` / `.not_.to_be_visible`
+                # into `.not_to_be_visible`.
+                if match:
+                    snake = _to_snake_method(match.group(1) or "", match.group(2))
+                    if not snake.startswith("not_"):
+                        snake = f"not_{snake}"
+                    edits.append((tokens[not_dot_idx].start, tok.end, f".{snake}"))
+                elif tok.string.startswith("to_"):
+                    edits.append((tokens[not_dot_idx].start, tok.end, f".not_{tok.string}"))
+            elif match:
+                edits.append((tok.start, tok.end, _to_snake_method(match.group(1) or "", match.group(2))))
 
-    return _apply_token_edits(code, edits)
+    if not edits:
+        return code
+    line_offsets: list[int] = [0]
+    for line in code.splitlines(keepends=True):
+        line_offsets.append(line_offsets[-1] + len(line))
+    replacements = [
+        (
+            line_offsets[start[0] - 1] + start[1],
+            line_offsets[end[0] - 1] + end[1],
+            repl,
+        )
+        for start, end, repl in sorted(edits, key=lambda item: item[0])
+    ]
+    parts: list[str] = []
+    cursor = 0
+    for start_off, end_off, repl in replacements:
+        parts.append(code[cursor:start_off])
+        parts.append(repl)
+        cursor = end_off
+    parts.append(code[cursor:])
+    return "".join(parts)
 
 
 def _find_script_issues(code: str) -> list[str]:
@@ -277,7 +330,18 @@ def _find_script_issues(code: str) -> list[str]:
                     "fetch the value via `.get_attribute(...)` / `.inner_text()` and assert in Python."
                 )
 
-        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_advisory_"):
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "not_"
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "expect"
+        ):
+            issues.append(
+                f"Line {node.lineno}: Playwright Python has no `.not_` attribute on `expect()`; use `.not_to_*()`."
+            )
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
             has_assertion = False
             stubs_window_open = False
             reads_opened_windows = False
@@ -486,6 +550,12 @@ def _find_script_issues(code: str) -> list[str]:
                         f"or remove the `{tok}` assertion."
                     )
 
+    if not any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
+        for node in ast.walk(tree)
+    ):
+        issues.append("Generated test file contains no `test_*` functions.")
+
     return issues
 
 
@@ -497,7 +567,17 @@ def _strip_code_fences(raw: str) -> str:
         flags=re.DOTALL | re.IGNORECASE,
     )
     if outer:
-        return outer.group(1).strip() + "\n"
+        # Check if there is an earlier line-anchored closing fence (multiple code blocks in response).
+        inner = outer.group(1)
+        if not re.search(r"^```[ \t]*$", inner, flags=re.MULTILINE):
+            return inner.strip() + "\n"
+    first_block = re.search(
+        r"^```(?:python3?|py)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*$",
+        text,
+        flags=re.DOTALL | re.MULTILINE | re.IGNORECASE,
+    )
+    if first_block:
+        return first_block.group(1).strip() + "\n"
     open_match = re.search(r"```(?:python3?|py)?[ \t]*\r?\n", text, flags=re.IGNORECASE)
     if open_match:
         close_idx = text.rfind("```")
@@ -555,20 +635,30 @@ def writer_node(state: QAState) -> QAState:
             f"```python\n{code}\n```"
         )
         repaired = _sanitize_generated_code(_extract_message_text(llm.invoke(repair_prompt)))
+        repaired_parses = True
         try:
             ast.parse(repaired)
-            code = repaired
         except SyntaxError:
-            # Never regress syntactically valid code into a SyntaxError during repair;
-            # if original was also invalid, keep repaired so executor/triager record test_generation_error.
-            if not orig_parses:
+            repaired_parses = False
+        if repaired_parses:
+            orig_unsafe = find_unsafe_python_issues(code) if orig_parses else []
+            repaired_unsafe = find_unsafe_python_issues(repaired)
+            repaired_issues = _find_script_issues(repaired)
+            # Accept repair if original didn't parse, OR if repair adds no new security issues
+            # and does not worsen the total static issue count.
+            if not orig_parses or (
+                (not repaired_unsafe or len(repaired_unsafe) <= len(orig_unsafe))
+                and len(repaired_issues) <= len(issues)
+            ):
                 code = repaired
+        elif not orig_parses:
+            code = repaired
 
     out_dir = Path(state["output_dir"])
     gen_dir = out_dir / "generated_tests"
     gen_dir.mkdir(parents=True, exist_ok=True)
     test_file = gen_dir / "test_agentic_generated.py"
-    test_file.write_text(code, encoding="utf-8")
+    atomic_write_text(test_file, code)
 
     return {
         "generated_test_code": code,

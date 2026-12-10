@@ -21,6 +21,7 @@ from agentic_qa.utils import (
     atomic_write_text,
     format_target_label,
     read_json_if_exists,
+    to_ist_timestamp,
 )
 
 
@@ -63,18 +64,30 @@ def _badge(text: str, tone: str = "neutral") -> str:
     return f'<span class="badge badge-{html.escape(tone)}">{html.escape(text)}</span>'
 
 
+def _as_str_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return [str(x) for x in raw if x is not None and str(x).strip()]
+    if isinstance(raw, str):
+        return [raw] if raw.strip() else []
+    return [str(raw)]
+
+
 def _format_params_html(kind: str, params: dict[str, Any]) -> str:
+    if not isinstance(params, dict):
+        params = {}
     parts: list[str] = []
     if kind == "generate":
         if params.get("row_count") is not None:
             parts.append(f"rows=<code>{html.escape(str(params['row_count']))}</code>")
-        langs = params.get("indic_languages") or []
+        langs = _as_str_list(params.get("indic_languages"))
         if langs:
-            lang_text = ", ".join(str(x) for x in langs)
+            lang_text = ", ".join(langs)
             parts.append(f"languages=<code>{html.escape(lang_text)}</code>")
-        edges = params.get("edge_cases") or []
+        edges = _as_str_list(params.get("edge_cases"))
         if edges:
-            parts.append(f"edge_cases=<code>{html.escape(', '.join(str(x) for x in edges))}</code>")
+            parts.append(f"edge_cases=<code>{html.escape(', '.join(edges))}</code>")
         if params.get("model"):
             parts.append(f"model=<code>{html.escape(str(params['model']))}</code>")
         if params.get("extra_instructions"):
@@ -88,22 +101,54 @@ def _format_params_html(kind: str, params: dict[str, Any]) -> str:
             parts.append(f"dataset=<code>{html.escape(str(params['dataset']))}</code>")
         if params.get("row_count") is not None:
             parts.append(f"rows=<code>{html.escape(str(params['row_count']))}</code>")
-        langs = params.get("indic_languages") or []
+        langs = _as_str_list(params.get("indic_languages"))
         if langs:
-            parts.append(f"languages=<code>{html.escape(', '.join(str(x) for x in langs))}</code>")
+            parts.append(f"languages=<code>{html.escape(', '.join(langs))}</code>")
         if params.get("model"):
             parts.append(f"model=<code>{html.escape(str(params['model']))}</code>")
     return "<div class='param-chips'>" + " ".join(f"<span class='chip'>{p}</span>" for p in parts) + "</div>"
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float | None = None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_href(href: str | None) -> str | None:
+    if not href:
+        return None
+    cleaned = href.strip()
+    if not cleaned:
+        return None
+    lower = cleaned.lower()
+    if lower.startswith(("http://", "https://")) or ("://" not in lower and not lower.startswith(("javascript:", "data:", "vbscript:"))):
+        return cleaned
+    return None
+
+
 def _format_results_html(kind: str, status: str, res: dict[str, Any]) -> str:
+    if not isinstance(res, dict):
+        res = {}
     if kind == "generate":
         tone = "ok" if status == "generated" else "bad"
         badge = _badge("GENERATED" if status == "generated" else status.upper(), tone)
         rows = res.get("generated_rows", 0)
-        tokens = int(res.get("total_tokens", 0) or 0)
+        tokens = _safe_int(res.get("total_tokens"), 0)
         dur = res.get("duration_seconds", 0)
-        mismatches = int(res.get("label_mismatches_count", 0) or 0)
+        mismatches = _safe_int(res.get("label_mismatches_count"), 0)
         mismatch_badge = (
             " " + _badge(f"{mismatches} label mismatch{'es' if mismatches != 1 else ''}", "warn")
             if mismatches > 0
@@ -115,12 +160,12 @@ def _format_results_html(kind: str, status: str, res: dict[str, Any]) -> str:
             f"{tokens:,} tokens · {html.escape(str(dur))}s</span>"
         )
 
-    passed = int(res.get("passed", 0) or 0)
-    total = int(res.get("total", 0) or 0)
-    failed = int(res.get("failed", max(0, total - passed)) or 0)
+    passed = _safe_int(res.get("passed"), 0)
+    total = _safe_int(res.get("total"), 0)
+    failed = _safe_int(res.get("failed"), max(0, total - passed))
     dur = res.get("duration_seconds", 0)
-    rate = res.get("pass_rate")
-    rate_str = f"{float(rate) * 100:.1f}%" if rate is not None else ("100.0%" if total and failed == 0 else "0.0%")
+    rate_num = _safe_float(res.get("pass_rate"), None)
+    rate_str = f"{rate_num * 100:.1f}%" if rate_num is not None else ("100.0%" if total and failed == 0 else "0.0%")
     tone = "ok" if total > 0 and failed == 0 else ("bad" if failed > 0 else "neutral")
     badge = _badge("PASS" if failed == 0 and total > 0 else "FAIL", tone)
     return (
@@ -165,11 +210,14 @@ def render_enquiry_lab_html(
     )
 
     enq = data.get("enquiry_tests") or {}
-    enq_results = enq.get("results") or []
+    if not isinstance(enq, dict):
+        enq = {}
+    raw_enq_results = enq.get("results") or []
+    enq_results = [r for r in raw_enq_results if isinstance(r, dict)] if isinstance(raw_enq_results, list) else []
     if enq:
-        enq_total = int(enq.get("total", len(enq_results)))
-        enq_passed = int(enq.get("passed", 0))
-        enq_failed = int(enq.get("failed", max(0, enq_total - enq_passed)))
+        enq_total = _safe_int(enq.get("total"), len(enq_results))
+        enq_passed = _safe_int(enq.get("passed"), 0)
+        enq_failed = _safe_int(enq.get("failed"), max(0, enq_total - enq_passed))
         enq_badge = _badge(
             f"{enq_passed}/{enq_total} passed",
             "ok" if enq_total > 0 and enq_failed == 0 else ("bad" if enq_failed > 0 else "neutral"),
@@ -177,7 +225,7 @@ def render_enquiry_lab_html(
         enq_meta = (
             f"Target: {_format_target_label(enq.get('target'))} · "
             f"Dataset: {enq.get('dataset', 'n/a')} · "
-            f"Run: {enq.get('generated_at', '')} · "
+            f"Run: {to_ist_timestamp(str(enq.get('generated_at', '')))} · "
             f"{enq.get('duration_seconds', 0)}s"
         )
     else:
@@ -192,29 +240,32 @@ def render_enquiry_lab_html(
         act_err = str(r.get("actual_error") or "")
         detail_txt = str(r.get("failure_reason") or "")
         if not detail_txt and r_passed:
-            detail_txt = "WhatsApp opened" if int(r.get("wa_opened_count") or 0) == 1 else "Validation matched"
+            detail_txt = "WhatsApp opened" if _safe_int(r.get("wa_opened_count"), 0) == 1 else "Validation matched"
+        exp_cell = html.escape(exp_err) if exp_err else '<span class="muted">valid submit</span>'
+        act_cell = html.escape(act_err) if act_err else '<span class="muted">—</span>'
         enq_rows_html += (
             f'<tr data-enq-status="{"pass" if r_passed else "fail"}">'
             f"<td><code>{html.escape(str(r.get('case_id', '')))}</code></td>"
             f"<td>{html.escape(str(r.get('name', '')))}</td>"
             f"<td><code>{html.escape(str(r.get('phone', '')))}</code></td>"
-            f"<td>{html.escape(exp_err) if exp_err else '<span class=\"muted\">valid submit</span>'}</td>"
-            f"<td>{html.escape(act_err) if act_err else '<span class=\"muted\">—</span>'}</td>"
+            f"<td>{exp_cell}</td>"
+            f"<td>{act_cell}</td>"
             f"<td>{status_badge}</td>"
-            f"<td class=\"small\">{html.escape(detail_txt)}</td>"
+            f'<td class="small">{html.escape(detail_txt)}</td>'
             "</tr>\n"
         )
     if not enq_rows_html:
         enq_rows_html = '<tr><td colspan="7" class="muted">No CSV enquiry dataset run recorded yet.</td></tr>'
 
-    history_entries = list(reversed(data.get("history") or []))
+    raw_hist = data.get("history") or []
+    history_entries = [e for e in reversed(raw_hist) if isinstance(e, dict)] if isinstance(raw_hist, list) else []
     history_count = len(history_entries)
     history_rows_html = ""
     for entry in history_entries:
         kind = str(entry.get("kind") or "test")
         kind_badge = _badge("Generate" if kind == "generate" else "CSV Test", "warn" if kind == "generate" else "neutral")
-        params = entry.get("parameters") or {}
-        res = entry.get("results") or {}
+        params = entry.get("parameters") if isinstance(entry.get("parameters"), dict) else {}
+        res = entry.get("results") if isinstance(entry.get("results"), dict) else {}
         ds_path = str(params.get("dataset") or res.get("dataset") or "")
         can_load = ds_path.startswith("generated/") or ds_path.startswith("uploads/")
         action_html = (
@@ -236,10 +287,15 @@ def render_enquiry_lab_html(
             '<tr><td colspan="5" class="muted">No synthetic generation or CSV test runs recorded yet.</td></tr>'
         )
 
+    safe_main_href = _safe_href(main_dashboard_href)
     back_link_html = (
-        f'<a href="{html.escape(main_dashboard_href)}" id="back-main-dashboard-link" class="theme-btn">← Main QA Dashboard</a>'
-        if main_dashboard_href
+        f'<a href="{html.escape(safe_main_href, quote=True)}" id="back-main-dashboard-link" class="theme-btn">← Main QA Dashboard</a>'
+        if safe_main_href
         else ""
+    )
+    model_preset_options = "\n".join(
+        f'              <option value="{html.escape(m, quote=True)}"></option>'
+        for m in ("rotate", *SYNTHETIC_ROTATION_MODELS)
     )
 
     return f"""<!doctype html>
@@ -585,10 +641,7 @@ def render_enquiry_lab_html(
             <label for="syn-model-input" title="Use 'rotate' to round-robin across {html.escape(', '.join(SYNTHETIC_ROTATION_MODELS))}">Model</label>
             <input type="text" id="syn-model-input" class="input" value="{html.escape(default_model)}" list="syn-model-presets" placeholder="rotate ({html.escape(', '.join(SYNTHETIC_ROTATION_MODELS))})">
             <datalist id="syn-model-presets">
-              <option value="rotate"></option>
-              <option value="gemini-3.5-flash"></option>
-              <option value="gemini-3.6-flash"></option>
-              <option value="gemini-3.5-flash-lite"></option>
+{model_preset_options}
             </datalist>
           </div>
           <div class="field">
@@ -648,7 +701,7 @@ def render_enquiry_lab_html(
             <input id="lab-csv-file-input" class="input" style="max-width: 240px;" type="file" accept=".csv,text/csv">
             <button type="button" id="lab-load-template-btn" class="filter-btn">Load Template</button>
             <button type="button" id="lab-csv-download-btn" class="filter-btn" hidden>Download Current CSV</button>
-            <a href="/api/enquiry/results.csv" id="lab-csv-results-link" class="filter-btn" download="enquiry_results.csv">Download Results CSV</a>
+            <a href="/api/enquiry/results.csv" id="lab-csv-results-link" class="filter-btn" download="enquiry_results.csv"{"" if enq_results else " hidden"}>Download Results CSV</a>
           </div>
           <div class="controls">
             <label class="small" for="lab-csv-target-select">Target:</label>
@@ -892,6 +945,8 @@ def render_enquiry_lab_html(
         if (resCountEl) {{
           resCountEl.textContent = payload.results.length + ' rows';
         }}
+        var resLink = document.getElementById('lab-csv-results-link');
+        if (resLink && payload.results.length) resLink.hidden = false;
         if (resDetails) resDetails.open = true;
         var tbody = document.getElementById('lab-results-tbody');
         if (tbody) {{
@@ -1021,13 +1076,18 @@ def render_enquiry_lab_html(
           edges.push(cb.value);
         }});
         var extra = ((document.getElementById('syn-extra-instructions') || {{}}).value || '').trim();
+        var tempParsed = null;
+        if (tempRaw !== '') {{
+          var tempNum = Number(tempRaw);
+          tempParsed = Number.isFinite(tempNum) ? tempNum : tempRaw;
+        }}
         return {{
           row_count: rowCount,
           indic_languages: langs,
           edge_cases: edges,
           extra_instructions: extra,
           model: model || null,
-          temperature: tempRaw ? Number(tempRaw) : null
+          temperature: tempParsed
         }};
       }}
 
@@ -1045,6 +1105,7 @@ def render_enquiry_lab_html(
 
       if (editor) {{
         editor.addEventListener('input', function () {{
+          lastGenerationParams = null;
           updateDownloadVisibility();
         }});
       }}
@@ -1052,15 +1113,24 @@ def render_enquiry_lab_html(
         fileInput.addEventListener('change', function () {{
           var file = fileInput.files && fileInput.files[0];
           if (!file) return;
+          if (file.size > 2000000) {{
+            if (csvStatus) csvStatus.textContent = 'Error: CSV file exceeds 2 MB browser upload limit.';
+            fileInput.value = '';
+            return;
+          }}
           currentDatasetName = file.name || 'uploaded.csv';
           lastGenerationParams = null;
           var reader = new FileReader();
+          reader.onerror = function () {{
+            if (csvStatus) csvStatus.textContent = 'Error: Could not read file ' + currentDatasetName;
+          }};
           reader.onload = function () {{
             if (editor) editor.value = String(reader.result || '');
             updateDownloadVisibility();
             if (csvStatus) csvStatus.textContent = 'Loaded ' + currentDatasetName;
           }};
           reader.readAsText(file);
+          fileInput.value = '';
         }});
       }}
       if (loadTemplateBtn) {{
@@ -1096,6 +1166,7 @@ def render_enquiry_lab_html(
       if (previewBtn) {{
         previewBtn.addEventListener('click', function () {{
           var payload = collectGeneratorPayload();
+          previewBtn.disabled = true;
           if (synStatus) synStatus.textContent = 'Building prompt...';
           fetch('/api/enquiry/prompt', {{
             method: 'POST',
@@ -1108,6 +1179,8 @@ def render_enquiry_lab_html(
             if (synStatus) synStatus.textContent = 'Prompt ready (' + (data.prompt || '').length + ' chars).';
           }}).catch(function (err) {{
             if (synStatus) synStatus.textContent = 'Error: ' + err.message;
+          }}).finally(function () {{
+            previewBtn.disabled = false;
           }});
         }});
       }}

@@ -340,3 +340,105 @@ def test_personas_ground_truth_pinning_and_visual_reviewer_drifted_nav(tmp_path:
         "mobile_375_menu_open",
     ]
     assert all(p.is_file() for _, p in captured)
+
+
+def test_wave1_healer_syntax_error_security_eof_diff_and_path_traversal(tmp_path: Path) -> None:
+    import pytest
+    from agentic_qa.nodes.healer import (
+        _build_git_unified_diff,
+        _create_draft_pr,
+        _repo_relative_path,
+        _validate_healed_code_integrity,
+    )
+
+    # C2: SyntaxError in original_code must NOT skip AST security validation of candidate_code
+    broken_orig = "def test_broken(:\n    pass\n"
+    evil_cand = "import os\ndef test_broken():\n    os.system('echo pwned')\n    assert True\n"
+    issues = _validate_healed_code_integrity(broken_orig, evil_cand)
+    assert any("Disallowed import `os`" in msg for msg in issues)
+
+    # H9a: Unified diff without trailing newline includes `\ No newline at end of file`
+    diff_text = _build_git_unified_diff(
+        "def test_a():\n    assert 1 == 1",
+        "def test_a():\n    assert 2 == 2\n",
+        rel_target=Path("tests/t.py"),
+    )
+    assert "\\ No newline at end of file\n" in diff_text
+    assert "-    assert 1 == 1\n" in diff_text
+    assert "+    assert 2 == 2\n" in diff_text
+
+    # H9b: Relative `../outside` path resolves outside repo and is rejected by _create_draft_pr
+    outside_rel = _repo_relative_path(Path("../outside_repo_test.py"), repo_root=tmp_path)
+    assert outside_rel.is_absolute()
+    with pytest.raises(RuntimeError, match="outside repository root"):
+        _create_draft_pr(Path("../outside_repo_test.py"), diff_text, tmp_path / "body.md", "title")
+
+
+def test_wave2_personas_survives_drifted_site_and_healer_class_and_counter_guards(
+    tmp_path: Path,
+) -> None:
+    from agentic_qa.nodes.healer import _validate_healed_code_integrity
+    from agentic_qa.nodes.personas import PERSONA_CONFIGS, _simulate_persona_journey
+
+    # H12: broken site without #auto or #enquiry-form records step_errors instead of crashing Phase 2B
+    broken_html = tmp_path / "broken_site.html"
+    broken_html.write_text("<!doctype html><html><body><h1>Broken Page</h1></body></html>", encoding="utf-8")
+    with patch("agentic_qa.nodes.personas.PERSONA_STEP_TIMEOUT_MS", 500):
+        obs = _simulate_persona_journey(broken_html.resolve().as_uri(), PERSONA_CONFIGS[1])
+    assert obs["whatsapp_stub_captured"] is False
+    assert len(obs["step_errors"]) >= 1
+
+    # M9: healer integrity catches removed Test* class method, added pytestmark skip, and duplicate unsafe calls
+    orig_cls = "class TestSuite:\n    def test_one(self):\n        assert 1 + 1 == 2\n"
+    removed_cls = "class TestSuite:\n    pass\n"
+    assert any("TestSuite.test_one" in msg for msg in _validate_healed_code_integrity(orig_cls, removed_cls))
+
+    skipped_mod = "import pytest\npytestmark = pytest.mark.skip\n" + orig_cls
+    assert any("pytestmark" in msg for msg in _validate_healed_code_integrity(orig_cls, skipped_mod))
+
+    orig_one_open = "def test_x():\n    open('a')\n    assert 1 + 1 == 2\n"
+    cand_two_open = "def test_x():\n    open('a')\n    open('b')\n    assert 1 + 1 == 2\n"
+    assert any("Unsafe change rejected" in msg for msg in _validate_healed_code_integrity(orig_one_open, cand_two_open))
+
+
+def test_wave3_a11y_and_visual_reviewer_nodes(tmp_path: Path) -> None:
+    import pytest
+    from agentic_qa.models import A11yReport, VisualReviewReport
+    from agentic_qa.nodes.a11y import a11y_node
+    from agentic_qa.nodes.visual_reviewer import visual_reviewer_node
+
+    fake_a11y = A11yReport(
+        url="http://127.0.0.1:8000",
+        violations_count=0,
+        passes_count=20,
+        violations=[],
+    )
+    with patch("agentic_qa.nodes.a11y.run_axe_scan", return_value=fake_a11y):
+        a_out = a11y_node({"base_url": "http://127.0.0.1:8000", "output_dir": str(tmp_path / "a11y")})
+    assert a_out["a11y_report"]["passes_count"] == 20
+    assert (tmp_path / "a11y" / "a11y_report.json").is_file()
+    assert (tmp_path / "a11y" / "a11y_report.md").is_file()
+
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    fake_vis = VisualReviewReport(overall_status="pass", summary="Looks clean", findings=[])
+    fake_llm = SimpleNamespace(
+        with_structured_output=lambda _cls: SimpleNamespace(invoke=lambda _msgs: fake_vis)
+    )
+    with (
+        patch("agentic_qa.nodes.visual_reviewer.capture_review_screenshots", return_value=[("desktop_1280", shot)]),
+        patch("agentic_qa.nodes.visual_reviewer.build_gemini_llm", return_value=fake_llm),
+    ):
+        v_out = visual_reviewer_node({"base_url": "http://127.0.0.1:8000", "output_dir": str(tmp_path / "vis")})
+    assert v_out["visual_review"]["overall_status"] == "pass"
+    assert (tmp_path / "vis" / "visual_review.json").is_file()
+
+    none_llm = SimpleNamespace(
+        with_structured_output=lambda _cls: SimpleNamespace(invoke=lambda _msgs: None)
+    )
+    with (
+        patch("agentic_qa.nodes.visual_reviewer.capture_review_screenshots", return_value=[("desktop_1280", shot)]),
+        patch("agentic_qa.nodes.visual_reviewer.build_gemini_llm", return_value=none_llm),
+    ):
+        with pytest.raises(RuntimeError, match="no structured VisualReviewReport"):
+            visual_reviewer_node({"base_url": "http://127.0.0.1:8000", "output_dir": str(tmp_path / "vis2")})

@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import threading
 import time
 
 from agentic_qa.models import ExecutionResult, FailureDetail, QAState
-from agentic_qa.utils import find_unsafe_python_issues, parse_junit_xml_records
+from agentic_qa.utils import atomic_write_text, find_unsafe_python_issues, parse_junit_xml_records
 
 
 ALLOWED_ENV_KEYS = frozenset(
@@ -75,10 +76,65 @@ def build_sandboxed_env(base_env: dict[str, str] | None = None) -> dict[str, str
     return clean
 
 
-def _parse_junit_xml(junit_path: Path) -> tuple[int, int, int, int, int, list[FailureDetail]]:
-    total, passed, failed, errors, skipped, records = parse_junit_xml_records(junit_path)
-    failures = [FailureDetail(**rec) for rec in records]
-    return total, passed, failed, errors, skipped, failures
+def _default_playwright_browsers_path() -> str | None:
+    """Resolve the host's default ms-playwright browser cache path before isolating HOME."""
+    existing = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    if existing:
+        return existing
+    home = Path.home()
+    candidates = [
+        home / "Library" / "Caches" / "ms-playwright",  # macOS
+        home / ".cache" / "ms-playwright",  # Linux
+        home / "AppData" / "Local" / "ms-playwright",  # Windows
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return str(candidate)
+    return None
+
+
+def _build_pytest_cmd(
+    *,
+    target_test: Path,
+    base_url: str,
+    junit_path: Path,
+    pw_output_dir: Path,
+    use_conftest: bool,
+    stop_on_first_failure: bool,
+    headed: bool,
+    slow_mo: int,
+    empty_ini_path: Path | None = None,
+) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "pytest",
+        str(target_test),
+        "-v",
+        *(
+            []
+            if use_conftest
+            else [
+                "--noconftest",
+                *(["-c", str(empty_ini_path)] if empty_ini_path is not None else []),
+                "-W",
+                "ignore:Session-scoped fixtures defined as instance methods are deprecated:pytest.PytestRemovedIn10Warning",
+            ]
+        ),
+        *(["-x"] if stop_on_first_failure else []),
+        *(["--headed"] if headed else []),
+        *(["--slowmo", str(slow_mo)] if slow_mo > 0 else []),
+        "--base-url",
+        base_url,
+        "--junitxml",
+        str(junit_path),
+        "--output",
+        str(pw_output_dir),
+        "--tracing",
+        "retain-on-failure",
+        "--screenshot",
+        "only-on-failure",
+    ]
 
 
 def _kill_process_group(proc: subprocess.Popen[str]) -> None:
@@ -145,6 +201,13 @@ def _run_pytest_subprocess(
                 output=_coerce_text(exc.output) + _coerce_text(out_tail),
                 stderr=_coerce_text(exc.stderr) + _coerce_text(err_tail),
             ) from None
+        except BaseException:
+            _kill_process_group(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            raise
 
     lines: list[str] = []
 
@@ -168,26 +231,45 @@ def _run_pytest_subprocess(
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        if proc.stdout is not None:
+        reader.join(timeout=2.0)
+        if proc.stdout is not None and not proc.stdout.closed:
             try:
                 proc.stdout.close()
             except OSError:
                 pass
-        reader.join(timeout=2.0)
         raise subprocess.TimeoutExpired(
             cmd=cmd,
             timeout=timeout,
             output="".join(lines),
         ) from None
-    finally:
+    except BaseException:
+        _kill_process_group(proc)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        reader.join(timeout=2.0)
         if proc.stdout is not None and not proc.stdout.closed:
-            reader.join(timeout=2.0)
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        raise
+    finally:
+        reader.join(timeout=2.0)
+        if proc.stdout is not None and not proc.stdout.closed:
             try:
                 proc.stdout.close()
             except OSError:
                 pass
 
     return returncode, "".join(lines), ""
+
+
+def _parse_junit_xml(junit_path: Path) -> tuple[int, int, int, int, int, list[FailureDetail]]:
+    total, passed, failed, errors, skipped, records = parse_junit_xml_records(junit_path)
+    failures = [FailureDetail(**rec) for rec in records]
+    return total, passed, failed, errors, skipped, failures
 
 
 def run_sandboxed_pytest(
@@ -201,6 +283,8 @@ def run_sandboxed_pytest(
     slow_mo: int = 0,
     enforce_ast_safety: bool = True,
     timeout: int = 180,
+    cwd: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> ExecutionResult:
     """Execute *test_file* via pytest in a credential-scrubbed subprocess."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -232,49 +316,53 @@ def run_sandboxed_pytest(
                 failures=[FailureDetail(test_name="security_policy", message=msg[:2000])],
             )
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "pytest",
-        str(test_file_resolved),
-        "-v",
-        *(
-            []
-            if use_conftest
-            else [
-                "--noconftest",
-                "-W",
-                "ignore:Session-scoped fixtures defined as instance methods are deprecated:pytest.PytestRemovedIn10Warning",
-            ]
-        ),
-        *(["-x"] if stop_on_first_failure else []),
-        *(["--headed"] if headed else []),
-        *(["--slowmo", str(slow_mo)] if slow_mo > 0 else []),
-        "--base-url",
-        base_url,
-        "--junitxml",
-        str(junit_path),
-        "--output",
-        str(pw_output_dir),
-        "--tracing",
-        "retain-on-failure",
-        "--screenshot",
-        "only-on-failure",
-    ]
-
     started = time.monotonic()
     env = build_sandboxed_env()
+    if extra_env:
+        env.update(extra_env)
+    isolate_generated = not use_conftest
     cwd_ctx = (
-        nullcontext(None)
-        if use_conftest
-        else tempfile.TemporaryDirectory(prefix="sharda_exec_cwd_")
+        tempfile.TemporaryDirectory(prefix="sharda_exec_cwd_")
+        if isolate_generated
+        else nullcontext(None)
     )
     try:
         with cwd_ctx as tmp_cwd:
+            target_test = test_file_resolved
+            empty_ini: Path | None = None
+            run_cwd = cwd
+            if tmp_cwd is not None:
+                tmp_root = Path(tmp_cwd)
+                run_cwd = tmp_root
+                # Isolate generated test from repo root (`__file__`), pyproject.toml, and host HOME.
+                if test_file_resolved.is_file():
+                    target_test = tmp_root / test_file_resolved.name
+                    shutil.copy2(test_file_resolved, target_test)
+                empty_ini = tmp_root / "pytest_sandbox.ini"
+                empty_ini.write_text("[pytest]\n", encoding="utf-8")
+                pw_cache = _default_playwright_browsers_path()
+                if pw_cache:
+                    env["PLAYWRIGHT_BROWSERS_PATH"] = pw_cache
+                isolated_home = tmp_root / "sandbox_home"
+                isolated_home.mkdir(exist_ok=True)
+                env["HOME"] = str(isolated_home)
+                env.pop("PYTHONPATH", None)
+
+            cmd = _build_pytest_cmd(
+                target_test=target_test,
+                base_url=base_url,
+                junit_path=junit_path,
+                pw_output_dir=pw_output_dir,
+                use_conftest=use_conftest,
+                stop_on_first_failure=stop_on_first_failure,
+                headed=headed,
+                slow_mo=slow_mo,
+                empty_ini_path=empty_ini,
+            )
             returncode, raw_stdout, raw_stderr = _run_pytest_subprocess(
                 cmd,
                 env=env,
-                cwd=Path(tmp_cwd) if tmp_cwd is not None else None,
+                cwd=run_cwd,
                 stream_output=stream_output,
                 timeout=timeout,
             )
@@ -300,6 +388,12 @@ def run_sandboxed_pytest(
 
     duration = round(time.monotonic() - started, 2)
     total, passed, failed, errors, skipped, failures = _parse_junit_xml(junit_path)
+    if returncode != 0 and total == 0 and failed == 0 and errors == 0:
+        errors = 1
+        crash_detail = (
+            raw_stderr or raw_stdout or f"pytest exited with code {returncode} without writing JUnit XML."
+        ).strip()
+        failures = [FailureDetail(test_name="pytest_crash", message=crash_detail[-2000:])]
     return ExecutionResult(
         exit_code=returncode,
         total=total,
@@ -329,7 +423,5 @@ def executor_node(state: QAState) -> QAState:
         enforce_ast_safety=True,
     )
     result_dict = result.model_dump()
-    (out_dir / "execution.json").write_text(
-        json.dumps(result_dict, indent=2), encoding="utf-8"
-    )
+    atomic_write_text(out_dir / "execution.json", json.dumps(result_dict, indent=2))
     return {"execution": result_dict}

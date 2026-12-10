@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,12 @@ import re
 import tempfile
 import threading
 import time
-from typing import Sequence
+from typing import Iterator, Sequence
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 from agentic_qa.utils import atomic_write_text
 
@@ -21,28 +27,43 @@ DEFAULT_GEMINI_MODEL: str = ROTATION_MODELS[0]
 ROTATION_SENTINELS = frozenset({"rotate", "auto"})
 
 _FAILOVER_MARKERS = (
-    "429",
-    "503",
-    "504",
     "resource_exhausted",
     "rate_limit",
     "ratelimit",
-    "quota",
+    "too many requests",
+    "quota exceeded",
+    "quota_exceeded",
+    "quotafailure",
     "unavailable",
     "deadline_exceeded",
     "timed out",
+    "readtimeout",
+    "connecttimeout",
+    "timeout",
     "overloaded",
+    "retrydelay",
 )
 _QUOTA_MARKERS = (
-    "429",
     "resource_exhausted",
     "rate_limit",
     "ratelimit",
-    "quota",
+    "too many requests",
+    "quota exceeded",
+    "quota_exceeded",
+    "quotafailure",
+    "retrydelay",
+)
+_HTTP_FAILOVER_STATUS_RE = re.compile(
+    r"(?:^[a-z0-9_.]+\s*:\s*|\b(?:http|status|code|error)\s*[:=]?\s*)(429|503|504)\b",
+    flags=re.IGNORECASE,
+)
+_HTTP_QUOTA_STATUS_RE = re.compile(
+    r"(?:^[a-z0-9_.]+\s*:\s*|\b(?:http|status|code|error)\s*[:=]?\s*)429\b",
+    flags=re.IGNORECASE,
 )
 _RETRY_DELAY_FIELD_RE = re.compile(r"""['"]retryDelay['"]\s*:\s*['"](\d+(?:\.\d+)?)s['"]""")
 _RETRY_IN_TEXT_RE = re.compile(
-    r"retry\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s",
+    r"retry\s+in\s+(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+(?:\.\d+)?)s)?",
     flags=re.IGNORECASE,
 )
 _QUOTA_DIM_MODEL_RE = re.compile(r"""['"]model['"]\s*:\s*['"]([A-Za-z0-9._-]+)['"]""")
@@ -50,6 +71,14 @@ _QUOTA_DIM_MODEL_RE = re.compile(r"""['"]model['"]\s*:\s*['"]([A-Za-z0-9._-]+)['
 _rotation_lock = threading.Lock()
 _rotation_cursor = 0
 _cooldown_until: dict[str, float] = {}
+
+
+def _user_suffix() -> str:
+    getuid = getattr(os, "getuid", None)
+    if callable(getuid):
+        return str(getuid())
+    raw = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", raw)
 
 
 def _cooldown_file_path() -> Path | None:
@@ -63,13 +92,31 @@ def _cooldown_file_path() -> Path | None:
     # Keep unit tests isolated from host cooldown state unless GEMINI_COOLDOWN_PATH is explicitly set.
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return None
-    return Path(tempfile.gettempdir()) / "sharda_qa_gemini_cooldown.json"
+    return Path(tempfile.gettempdir()) / f"sharda_qa_gemini_cooldown_{_user_suffix()}.json"
+
+
+@contextmanager
+def _cooldown_file_lock(path: Path | None) -> Iterator[None]:
+    if path is None or fcntl is None:
+        yield
+        return
+    lock_path = path.parent / f"{path.name}.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        yield
 
 
 def _load_active_cooldowns_locked(now: float) -> dict[str, float]:
     merged: dict[str, float] = {m: ts for m, ts in _cooldown_until.items() if ts > now}
     path = _cooldown_file_path()
-    if path is not None and path.is_file():
+    if path is not None and not path.is_symlink() and path.is_file():
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -85,7 +132,7 @@ def _load_active_cooldowns_locked(now: float) -> dict[str, float]:
 
 def _persist_cooldowns_locked(cooldowns: dict[str, float], now: float) -> None:
     path = _cooldown_file_path()
-    if path is None:
+    if path is None or path.is_symlink():
         return
     active = {m: ts for m, ts in cooldowns.items() if ts > now}
     try:
@@ -94,16 +141,36 @@ def _persist_cooldowns_locked(cooldowns: dict[str, float], now: float) -> None:
         pass
 
 
+def _extract_http_status(exc: BaseException) -> int | None:
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
 def is_failover_error(exc: BaseException) -> bool:
     """Return True if *exc* is a rate-limit, quota, or transient backend error eligible for model failover."""
+    if isinstance(exc, TimeoutError):
+        return True
+    status = _extract_http_status(exc)
+    if status in {429, 503, 504}:
+        return True
     combined = f"{type(exc).__name__}: {exc}".lower()
-    return any(marker in combined for marker in _FAILOVER_MARKERS)
+    if any(marker in combined for marker in _FAILOVER_MARKERS):
+        return True
+    return bool(_HTTP_FAILOVER_STATUS_RE.search(combined))
 
 
 def is_quota_rate_limit_error(exc: BaseException) -> bool:
     """Return True if *exc* indicates a 429 / quota exhaustion error that should cool down the model."""
+    status = _extract_http_status(exc)
+    if status == 429:
+        return True
     combined = f"{type(exc).__name__}: {exc}".lower()
-    return any(marker in combined for marker in _QUOTA_MARKERS)
+    if any(marker in combined for marker in _QUOTA_MARKERS):
+        return True
+    return bool(_HTTP_QUOTA_STATUS_RE.search(combined))
 
 
 def parse_rate_limit_details(model_name: str, exc: BaseException) -> tuple[float, set[str]]:
@@ -116,7 +183,7 @@ def parse_rate_limit_details(model_name: str, exc: BaseException) -> tuple[float
         delay_sec = float(field_match.group(1))
     else:
         human_match = _RETRY_IN_TEXT_RE.search(text)
-        if human_match:
+        if human_match and any(human_match.groups()):
             hours = int(human_match.group(1) or 0)
             minutes = int(human_match.group(2) or 0)
             seconds = float(human_match.group(3) or 0.0)
@@ -145,37 +212,42 @@ def mark_model_rate_limited(model_name: str, exc: BaseException) -> tuple[float,
     delay_sec, affected = parse_rate_limit_details(model_name, exc)
     now = time.time()
     until = now + delay_sec
+    path = _cooldown_file_path()
     with _rotation_lock:
-        active = _load_active_cooldowns_locked(now)
-        for m in affected:
-            active[m] = max(active.get(m, 0.0), until)
-        _cooldown_until.clear()
-        _cooldown_until.update(active)
-        _persist_cooldowns_locked(active, now)
+        with _cooldown_file_lock(path):
+            active = _load_active_cooldowns_locked(now)
+            for m in affected:
+                active[m] = max(active.get(m, 0.0), until)
+            _cooldown_until.clear()
+            _cooldown_until.update(active)
+            _persist_cooldowns_locked(active, now)
     return delay_sec, affected
 
 
 def is_model_cooling_down(model_name: str) -> bool:
     """Return True if *model_name* is currently on quota cooldown."""
     now = time.time()
+    path = _cooldown_file_path()
     with _rotation_lock:
-        active = _load_active_cooldowns_locked(now)
-        return active.get(model_name, 0.0) > now
+        with _cooldown_file_lock(path):
+            active = _load_active_cooldowns_locked(now)
+            return active.get(model_name, 0.0) > now
 
 
 def reset_model_rotation(*, clear_cooldowns: bool = True) -> None:
     """Reset the in-process round-robin rotation cursor (and optionally cooldown state)."""
     global _rotation_cursor
+    path = _cooldown_file_path()
     with _rotation_lock:
         _rotation_cursor = 0
         if clear_cooldowns:
             _cooldown_until.clear()
-            path = _cooldown_file_path()
             if path is not None:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                with _cooldown_file_lock(path):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
 
 def parse_model_pool(spec: str | Sequence[str] | None) -> tuple[str, ...]:
@@ -253,8 +325,10 @@ def select_rotated_model(
         return pool if fallback_order else pool[0]
 
     now = time.time()
+    path = _cooldown_file_path()
     with _rotation_lock:
-        active_cooldowns = _load_active_cooldowns_locked(now)
+        with _cooldown_file_lock(path):
+            active_cooldowns = _load_active_cooldowns_locked(now)
         available = tuple(m for m in pool if active_cooldowns.get(m, 0.0) <= now)
         cooling = tuple(
             sorted(
@@ -267,9 +341,8 @@ def select_rotated_model(
             _rotation_cursor += 1
             ordered = available[idx:] + available[:idx] + cooling
         else:
-            idx = _rotation_cursor % len(cooling)
-            _rotation_cursor += 1
-            ordered = cooling[idx:] + cooling[:idx]
+            # All models cooling down: strictly honor soonest expiry order.
+            ordered = cooling
 
     if fallback_order:
         return ordered

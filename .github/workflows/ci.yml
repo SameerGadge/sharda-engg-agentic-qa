@@ -34,11 +34,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install ruff
         run: |
           python -m pip install --upgrade pip
-          pip install ruff
+          pip install -e ".[dev]"
 
       - name: Run ruff check
         run: ruff check src tests tests_agentic
@@ -56,6 +57,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
         run: |
@@ -68,7 +70,13 @@ jobs:
       - name: Run deterministic Playwright suite
         env:
           INPUT_TARGET: ${{ inputs.target }}
-        run: pytest tests -v --target "${INPUT_TARGET:-live}"
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          DEFAULT_TARGET="fixtures"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            DEFAULT_TARGET="live"
+          fi
+          pytest tests -v --target "${INPUT_TARGET:-$DEFAULT_TARGET}"
 
       - name: Upload Playwright traces and screenshots on failure
         if: failure()
@@ -92,6 +100,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install package with agentic dependencies
         run: |

@@ -12,6 +12,7 @@ from agentic_qa.enquiry_tests import (
     ERR_INVALID_PHONE,
     ERR_MISSING_NAME,
 )
+from agentic_qa.utils import atomic_write_text
 
 
 def cases_to_csv_text(cases: Sequence[EnquiryTestCase]) -> str:
@@ -34,8 +35,7 @@ def cases_to_csv_text(cases: Sequence[EnquiryTestCase]) -> str:
 def write_enquiry_csv(cases: Sequence[EnquiryTestCase], csv_path: str | Path) -> Path:
     """Write *cases* to a UTF-8 CSV file using the 4-column schema."""
     path = Path(csv_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(cases_to_csv_text(cases), encoding="utf-8")
+    atomic_write_text(path, cases_to_csv_text(cases))
     return path
 
 

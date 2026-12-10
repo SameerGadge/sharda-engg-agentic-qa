@@ -6,19 +6,21 @@ from functools import partial
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler
 import json
+import mimetypes
 from pathlib import Path
 import re
+import sys
 import threading
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
 from agentic_qa import dashboard
 from agentic_qa.enquiry_creation import cases_to_csv_text, starter_template_cases
 from agentic_qa.enquiry_dashboard import generate_enquiry_lab
-from agentic_qa.enquiry_tests import load_enquiry_history, run_enquiry_csv
+from agentic_qa.enquiry_tests import load_enquiry_csv, load_enquiry_history, run_enquiry_csv
 from agentic_qa.server import _QuietThreadingHTTPServer, serve_fixtures
-from agentic_qa.utils import IST, LIVE_SITE_URL
+from agentic_qa.utils import IST, LIVE_SITE_URL, atomic_write_text
 
 
 def _starter_template_csv_text() -> str:
@@ -26,15 +28,15 @@ def _starter_template_csv_text() -> str:
 
 
 def _safe_csv_filename(raw_name: str | None) -> str:
-    # Strip both POSIX and Windows path separators, quotes, and control chars.
+    # Strip both POSIX and Windows path separators, quotes, and control chars; cap length below POSIX NAME_MAX.
     normalized = str(raw_name or "uploaded.csv").replace("\\", "/")
     candidate = Path(normalized).name.strip()
     candidate = re.sub(r'[\x00-\x1f\x7f"<>:|?*]+', "_", candidate).strip(". ")
     if not candidate or candidate in {".", ".."}:
         return "uploaded.csv"
-    if not candidate.lower().endswith(".csv"):
-        candidate += ".csv"
-    return candidate
+    stem = candidate[:-4] if candidate.lower().endswith(".csv") else candidate
+    stem = stem[:120].strip(". ") or "uploaded"
+    return f"{stem}.csv"
 
 
 def _unique_csv_path(directory: Path, filename: str, content: str | None = None) -> Path:
@@ -58,11 +60,54 @@ def _unique_csv_path(directory: Path, filename: str, content: str | None = None)
     return directory / f"{stem}_{stamp}_{uuid.uuid4().hex[:6]}{suffix}"
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_ALLOWED_STATIC_SUFFIXES = frozenset(
+    {".html", ".json", ".csv", ".pdf", ".css", ".js", ".png", ".jpg", ".jpeg", ".svg", ".ico", ".txt"}
+)
+MAX_INTERACTIVE_CSV_ROWS = 500
+REQUEST_SOCKET_TIMEOUT_SECONDS = 30.0
+
+
+def _allowed_hosts_for_bind(host: str) -> frozenset[str]:
+    clean = host.strip().strip("[]").lower()
+    if clean in _LOOPBACK_HOSTS or not clean:
+        return _LOOPBACK_HOSTS
+    return _LOOPBACK_HOSTS | {clean}
+
+
+def _validate_generation_params(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("generation_params must be a JSON object.")
+    clean: dict[str, Any] = {}
+    for list_key in ("indic_languages", "edge_cases"):
+        if list_key in raw and raw[list_key] is not None:
+            val = raw[list_key]
+            if not isinstance(val, list) or len(val) > 50 or not all(
+                isinstance(item, str) and len(item) <= 100 for item in val
+            ):
+                raise ValueError(f"generation_params.{list_key} must be a list of strings (max 50 items).")
+            cleaned_items = [item.strip() for item in val if item.strip()]
+            if cleaned_items:
+                clean[list_key] = cleaned_items
+    if "model" in raw and raw["model"] is not None:
+        model_val = raw["model"]
+        if not isinstance(model_val, str) or len(model_val) > 200:
+            raise ValueError("generation_params.model must be a string (max 200 chars).")
+        if model_val.strip():
+            clean["model"] = model_val.strip()
+    return clean
+
+
 class _DashboardRequestHandler(SimpleHTTPRequestHandler):
     """Serves static dashboard files and JSON API endpoints for CSV & synthetic enquiry testing."""
 
     default_page: str = "index.html"
     ensure_main_dashboard: bool = True
+    allowed_hosts: frozenset[str] = _LOOPBACK_HOSTS
+    enquiry_lab_href: str = "enquiry_lab.html"
+    main_dashboard_href: str | None = None
 
     def __init__(
         self,
@@ -76,6 +121,10 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         render_lock: threading.Lock | None = None,
         default_page: str = "index.html",
         ensure_main_dashboard: bool = True,
+        allowed_hosts: frozenset[str] | None = None,
+        enquiry_lab_href: str = "enquiry_lab.html",
+        main_dashboard_href: str | None = None,
+        fingerprint_cache: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
         self.artifacts_dir = artifacts_dir
@@ -86,10 +135,45 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.render_lock = render_lock or run_lock
         self.default_page = default_page
         self.ensure_main_dashboard = ensure_main_dashboard
+        self.allowed_hosts = allowed_hosts if allowed_hosts is not None else _LOOPBACK_HOSTS
+        self.enquiry_lab_href = enquiry_lab_href
+        self.main_dashboard_href = main_dashboard_href
+        self.fingerprint_cache = fingerprint_cache
         super().__init__(*args, directory=directory, **kwargs)
+
+    def setup(self) -> None:
+        try:
+            self.request.settimeout(REQUEST_SOCKET_TIMEOUT_SECONDS)
+        except OSError:
+            pass
+        super().setup()
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
+
+    def end_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        )
+        super().end_headers()
+
+    def _allowed_host_set(self) -> frozenset[str]:
+        return getattr(self, "allowed_hosts", _LOOPBACK_HOSTS)
+
+    def _verify_host_header(self) -> None:
+        req_host = (self.headers.get("Host") or "").strip()
+        if not req_host:
+            return
+        parsed = urlparse(f"http://{req_host}")
+        hostname = (parsed.hostname or "").lower()
+        if not hostname or hostname not in self._allowed_host_set():
+            raise ValueError(f"Rejected request with disallowed Host header {req_host!r}.")
 
     def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
         body = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
@@ -98,7 +182,8 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
 
     def _send_csv_download(self, csv_text: str, filename: str) -> None:
         body = csv_text.encode("utf-8")
@@ -108,15 +193,22 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
 
     def _verify_same_origin(self) -> None:
+        self._verify_host_header()
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            raise ValueError("Rejected cross-site request.")
         origin = (self.headers.get("Origin") or "").strip()
         if not origin:
             return
         parsed = urlparse(origin)
+        if parsed.scheme.lower() not in {"http", "https"}:
+            raise ValueError(f"Rejected origin with disallowed scheme {origin!r}.")
         host = (parsed.hostname or "").lower()
-        if host not in {"127.0.0.1", "localhost", "::1"}:
+        if host not in self._allowed_host_set():
             raise ValueError(f"Rejected cross-origin request from {origin!r}.")
         req_host = (self.headers.get("Host") or "").strip()
         if req_host and parsed.netloc and parsed.netloc.lower() != req_host.lower():
@@ -134,15 +226,22 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         if len(raw_bytes) != length:
             raise ValueError("Incomplete request body.")
         raw = raw_bytes.decode("utf-8")
-        data = json.loads(raw)
+
+        def _reject_nonfinite(tok: str) -> Any:
+            raise ValueError(f"Non-standard JSON numeric constant not allowed: {tok!r}.")
+
+        data = json.loads(raw, parse_constant=_reject_nonfinite)
         if not isinstance(data, dict):
             raise ValueError("JSON request body must be an object.")
         return data
 
     def _serve_interactive_html(self, html_file: Path) -> bool:
-        if not html_file.is_file():
+        try:
+            if not html_file.is_file():
+                return False
+            raw_html = html_file.read_text(encoding="utf-8")
+        except (OSError, ValueError):
             return False
-        raw_html = html_file.read_text(encoding="utf-8")
         injected = raw_html.replace(
             "</head>",
             "  <script>window.__DASHBOARD_INTERACTIVE__ = true;</script>\n</head>",
@@ -154,10 +253,62 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
         return True
 
-    def _latest_artifact_mtime(self, include_main: bool) -> float:
+    def _serve_static_file(self, url_path: str) -> None:
+        rel = unquote(url_path).lstrip("/")
+        if not rel or "\x00" in rel:
+            self._send_json({"ok": False, "error": "Not found."}, status=HTTPStatus.NOT_FOUND)
+            return
+        parts = Path(rel).parts
+        if any(p in {".", ".."} or p.startswith(".") for p in parts):
+            self._send_json({"ok": False, "error": "Not found."}, status=HTTPStatus.NOT_FOUND)
+            return
+        root = self.output_dir.resolve()
+        try:
+            candidate = (root / rel).resolve()
+        except (OSError, ValueError):
+            self._send_json({"ok": False, "error": "Not found."}, status=HTTPStatus.NOT_FOUND)
+            return
+        if (
+            not candidate.is_relative_to(root)
+            or not candidate.is_file()
+            or candidate.suffix.lower() not in _ALLOWED_STATIC_SUFFIXES
+        ):
+            self._send_json({"ok": False, "error": "Not found."}, status=HTTPStatus.NOT_FOUND)
+            return
+        try:
+            body = candidate.read_bytes()
+        except OSError:
+            self._send_json({"ok": False, "error": "Could not read file."}, status=HTTPStatus.NOT_FOUND)
+            return
+        ctype, _ = mimetypes.guess_type(candidate.name)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", ctype or "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
+
+    def _resolved_main_dashboard_href(self) -> str | None:
+        explicit = getattr(self, "main_dashboard_href", None)
+        if explicit is not None:
+            return explicit
+        return "index.html" if (self.output_dir / "index.html").is_file() else None
+
+    def _resolved_enquiry_lab_href(self) -> str:
+        return getattr(self, "enquiry_lab_href", "enquiry_lab.html")
+
+    def _resolved_phase1_junit(self) -> Path | None:
+        if self.phase1_junit is not None:
+            return self.phase1_junit
+        default_junit = self.artifacts_dir / "phase1" / "junit.xml"
+        return default_junit if default_junit.is_file() else None
+
+    def _artifact_candidates(self, include_main: bool) -> list[Path]:
         candidates: list[Path] = [
             self.artifacts_dir / "enquiry_tests" / "results.json",
             self.artifacts_dir / "enquiry_tests" / "history.json",
@@ -173,14 +324,27 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
                     self.artifacts_dir / "phase2b" / "a11y_report.json",
                     self.artifacts_dir / "phase2b" / "visual_review.json",
                     self.artifacts_dir / "phase2b" / "personas_report.json",
-                    self.artifacts_dir / "phase2b" / "healer" / "heal_summary.json",
                     self.artifacts_dir / "phase3" / "benchmark_results.json",
                 ]
             )
-            if self.phase1_junit is not None:
-                candidates.append(self.phase1_junit)
+            p1_junit = self._resolved_phase1_junit()
+            if p1_junit is not None:
+                candidates.append(p1_junit)
+            p3_dir = self.artifacts_dir / "phase3"
+            if p3_dir.is_dir():
+                try:
+                    for sub in sorted(p3_dir.iterdir()):
+                        if sub.is_dir():
+                            candidates.append(sub / "phase1_junit.xml")
+                            candidates.append(sub / "phase2a" / "execution.json")
+                            candidates.append(sub / "phase2a" / "triage.json")
+                except OSError:
+                    pass
+        return candidates
+
+    def _latest_artifact_mtime(self, include_main: bool) -> float:
         latest = 0.0
-        for p in candidates:
+        for p in self._artifact_candidates(include_main):
             try:
                 if p.is_file():
                     latest = max(latest, p.stat().st_mtime)
@@ -188,58 +352,106 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
                 continue
         return latest
 
+    def _artifact_fingerprint(self, include_main: bool) -> tuple[tuple[str, bool, int, int], ...]:
+        items: list[tuple[str, bool, int, int]] = []
+        for p in self._artifact_candidates(include_main):
+            try:
+                if p.is_file():
+                    st = p.stat()
+                    items.append((str(p), True, st.st_mtime_ns, st.st_size))
+                else:
+                    items.append((str(p), False, 0, 0))
+            except OSError:
+                items.append((str(p), False, 0, 0))
+        return tuple(items)
+
     def _get_render_lock(self) -> threading.Lock:
         return getattr(self, "render_lock", self.run_lock)
 
     def _ensure_fresh_page(self, target_file: Path, *, is_lab: bool) -> None:
         include_main = not is_lab
+        fp_cache: dict[str, Any] | None = getattr(self, "fingerprint_cache", None)
+        cache_key = "lab" if is_lab else "main"
+        current_fp = self._artifact_fingerprint(include_main)
         try:
             file_mtime = target_file.stat().st_mtime if target_file.is_file() else -1.0
         except OSError:
             file_mtime = -1.0
-        if file_mtime >= 0.0 and self._latest_artifact_mtime(include_main) <= file_mtime:
+        if (
+            file_mtime >= 0.0
+            and self._latest_artifact_mtime(include_main) <= file_mtime
+            and (fp_cache is None or fp_cache.get(cache_key) == current_fp)
+        ):
             return
         with self._get_render_lock():
+            current_fp = self._artifact_fingerprint(include_main)
             try:
                 file_mtime = target_file.stat().st_mtime if target_file.is_file() else -1.0
             except OSError:
                 file_mtime = -1.0
-            if file_mtime >= 0.0 and self._latest_artifact_mtime(include_main) <= file_mtime:
+            if (
+                file_mtime >= 0.0
+                and self._latest_artifact_mtime(include_main) <= file_mtime
+                and (fp_cache is None or fp_cache.get(cache_key) == current_fp)
+            ):
                 return
             if is_lab:
                 generate_enquiry_lab(
                     artifacts_dir=self.artifacts_dir,
                     output_path=target_file,
-                    main_dashboard_href="index.html" if (self.output_dir / "index.html").is_file() else None,
+                    main_dashboard_href=self._resolved_main_dashboard_href(),
                 )
             elif getattr(self, "ensure_main_dashboard", True):
                 dashboard.generate_dashboard(
                     artifacts_dir=self.artifacts_dir,
                     output_dir=self.output_dir,
-                    phase1_junit=self.phase1_junit,
+                    phase1_junit=self._resolved_phase1_junit(),
                     append_history=False,
+                    enquiry_lab_href=self._resolved_enquiry_lab_href(),
                 )
+            if fp_cache is not None:
+                fp_cache[cache_key] = current_fp
 
     def _refresh_pages(self) -> None:
         render_lock = self._get_render_lock()
         acquired_separate = render_lock is not self.run_lock
         lock_ctx = render_lock if acquired_separate else nullcontext()
+        fp_cache: dict[str, Any] | None = getattr(self, "fingerprint_cache", None)
         with lock_ctx:
             if getattr(self, "ensure_main_dashboard", True):
                 dashboard.generate_dashboard(
                     artifacts_dir=self.artifacts_dir,
                     output_dir=self.output_dir,
-                    phase1_junit=self.phase1_junit,
+                    phase1_junit=self._resolved_phase1_junit(),
                     append_history=False,
+                    enquiry_lab_href=self._resolved_enquiry_lab_href(),
                 )
+                if fp_cache is not None:
+                    fp_cache["main"] = self._artifact_fingerprint(True)
+                    fp_cache["lab"] = self._artifact_fingerprint(False)
                 return
             generate_enquiry_lab(
                 artifacts_dir=self.artifacts_dir,
                 output_path=self.output_dir / "enquiry_lab.html",
-                main_dashboard_href="index.html" if (self.output_dir / "index.html").is_file() else None,
+                main_dashboard_href=self._resolved_main_dashboard_href(),
             )
+            if fp_cache is not None:
+                fp_cache["lab"] = self._artifact_fingerprint(False)
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._handle_get_or_head(head_only=True)
 
     def do_GET(self) -> None:  # noqa: N802
+        self._handle_get_or_head(head_only=False)
+
+    def _handle_get_or_head(self, *, head_only: bool) -> None:
+        self._head_only = head_only
+        try:
+            self._verify_host_header()
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            return
+
         parsed = urlparse(self.path)
         path = parsed.path
         default_page = getattr(self, "default_page", "index.html")
@@ -285,10 +497,15 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
         if path == "/api/enquiry/results.csv":
             csv_path = self.artifacts_dir / "enquiry_tests" / "results.csv"
             if csv_path.is_file():
-                self._send_csv_download(
-                    csv_path.read_text(encoding="utf-8"),
-                    "enquiry_results.csv",
-                )
+                try:
+                    csv_body = csv_path.read_text(encoding="utf-8")
+                except (OSError, ValueError):
+                    self._send_json(
+                        {"ok": False, "error": "Could not read enquiry CSV results."},
+                        status=HTTPStatus.NOT_FOUND,
+                    )
+                    return
+                self._send_csv_download(csv_body, "enquiry_results.csv")
             else:
                 self._send_json(
                     {"ok": False, "error": "No enquiry CSV results found yet."},
@@ -337,7 +554,7 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
             )
             return
 
-        super().do_GET()
+        self._serve_static_file(path)
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
@@ -374,14 +591,16 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _handle_generate(self) -> None:
+        from agentic_qa.enquiry_synthetic import (
+            DEFAULT_TEMPERATURE,
+            ModelOutputError,
+            generate_synthetic_cases,
+            validate_temperature,
+        )
+
         try:
             self._verify_same_origin()
             body = self._read_json_body()
-            from agentic_qa.enquiry_synthetic import (
-                DEFAULT_TEMPERATURE,
-                generate_synthetic_cases,
-                validate_temperature,
-            )
 
             raw_model = body.get("model")
             if raw_model is not None and not isinstance(raw_model, str):
@@ -433,6 +652,8 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
             )
         except ValueError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        except ModelOutputError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
         except Exception as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
@@ -451,20 +672,23 @@ class _DashboardRequestHandler(SimpleHTTPRequestHandler):
             enquiry_dir = self.artifacts_dir / "enquiry_tests"
             uploads_dir = enquiry_dir / "uploads"
 
-            gen_params = body.get("generation_params")
+            gen_params = _validate_generation_params(body.get("generation_params"))
 
             with self.run_lock:
                 uploads_dir.mkdir(parents=True, exist_ok=True)
                 dataset_path = _unique_csv_path(uploads_dir, base_filename, content=csv_text)
-                dataset_path.write_text(csv_text, encoding="utf-8")
+                atomic_write_text(dataset_path, csv_text)
+                parsed_cases = load_enquiry_csv(dataset_path)
+                if len(parsed_cases) > MAX_INTERACTIVE_CSV_ROWS:
+                    raise ValueError(
+                        f"CSV dataset has {len(parsed_cases)} rows; interactive runs are capped at "
+                        f"{MAX_INTERACTIVE_CSV_ROWS} rows (use `agentic-enquiry-test run` CLI for larger files)."
+                    )
                 run_params: dict[str, Any] = {
                     "target_mode": target,
                     "dataset": f"uploads/{dataset_path.name}",
                 }
-                if isinstance(gen_params, dict):
-                    for key in ("indic_languages", "edge_cases", "model"):
-                        if gen_params.get(key):
-                            run_params[key] = gen_params[key]
+                run_params.update(gen_params)
                 url_ctx = (
                     nullcontext(LIVE_SITE_URL)
                     if target == "live"
@@ -504,24 +728,35 @@ def create_dashboard_server(
     ensure_main_dashboard: bool = True,
     run_lock: threading.Lock | None = None,
     render_lock: threading.Lock | None = None,
+    enquiry_lab_href: str = "enquiry_lab.html",
+    main_dashboard_href: str | None = None,
+    skip_initial_build: bool = False,
 ) -> _QuietThreadingHTTPServer:
     """Build dashboard assets and return an interactive HTTP server."""
-    if ensure_main_dashboard:
-        dashboard.generate_dashboard(
-            artifacts_dir=artifacts_dir,
-            output_dir=output_dir,
-            phase1_junit=phase1_junit,
-            append_history=False,
-        )
-    else:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        generate_enquiry_lab(
-            artifacts_dir=artifacts_dir,
-            output_path=output_dir / "enquiry_lab.html",
-            main_dashboard_href="index.html" if (output_dir / "index.html").is_file() else None,
-        )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if not skip_initial_build:
+        if ensure_main_dashboard:
+            dashboard.generate_dashboard(
+                artifacts_dir=artifacts_dir,
+                output_dir=output_dir,
+                phase1_junit=phase1_junit,
+                append_history=False,
+                enquiry_lab_href=enquiry_lab_href,
+            )
+        else:
+            resolved_main_href = (
+                main_dashboard_href
+                if main_dashboard_href is not None
+                else ("index.html" if (output_dir / "index.html").is_file() else None)
+            )
+            generate_enquiry_lab(
+                artifacts_dir=artifacts_dir,
+                output_path=output_dir / "enquiry_lab.html",
+                main_dashboard_href=resolved_main_href,
+            )
     active_run_lock = run_lock or threading.Lock()
     active_render_lock = render_lock or threading.Lock()
+    fingerprint_cache: dict[str, Any] = {}
     handler = partial(
         _DashboardRequestHandler,
         directory=str(output_dir.resolve()),
@@ -533,6 +768,10 @@ def create_dashboard_server(
         render_lock=active_render_lock,
         default_page=default_page,
         ensure_main_dashboard=ensure_main_dashboard,
+        allowed_hosts=_allowed_hosts_for_bind(host),
+        enquiry_lab_href=enquiry_lab_href,
+        main_dashboard_href=main_dashboard_href,
+        fingerprint_cache=fingerprint_cache,
     )
     return _QuietThreadingHTTPServer((host, port), handler)
 
@@ -546,6 +785,8 @@ def create_enquiry_lab_server(
     fixtures_dir: Path = Path("fixtures"),
     run_lock: threading.Lock | None = None,
     render_lock: threading.Lock | None = None,
+    main_dashboard_href: str | None = None,
+    skip_initial_build: bool = False,
 ) -> _QuietThreadingHTTPServer:
     """Build standalone Enquiry Lab assets and return an interactive HTTP server."""
     return create_dashboard_server(
@@ -559,6 +800,8 @@ def create_enquiry_lab_server(
         ensure_main_dashboard=False,
         run_lock=run_lock,
         render_lock=render_lock,
+        main_dashboard_href=main_dashboard_href,
+        skip_initial_build=skip_initial_build,
     )
 
 
@@ -571,13 +814,17 @@ def serve_enquiry_lab(
     fixtures_dir: Path = Path("fixtures"),
 ) -> int:
     """Serve the standalone Enquiry Lab dashboard until interrupted."""
-    server = create_enquiry_lab_server(
-        artifacts_dir=artifacts_dir,
-        output_dir=output_dir,
-        host=host,
-        port=port,
-        fixtures_dir=fixtures_dir,
-    )
+    try:
+        server = create_enquiry_lab_server(
+            artifacts_dir=artifacts_dir,
+            output_dir=output_dir,
+            host=host,
+            port=port,
+            fixtures_dir=fixtures_dir,
+        )
+    except OSError as exc:
+        print(f"Could not start Enquiry Lab server on {host}:{port}: {exc}", file=sys.stderr)
+        return 1
     bound_port = server.server_address[1]
     print(f"Serving Enquiry Lab dashboard on http://{host}:{bound_port}/", flush=True)
     try:
@@ -597,16 +844,22 @@ def serve_dashboard(
     port: int = 8000,
     fixtures_dir: Path = Path("fixtures"),
     phase1_junit: Path | None = None,
+    skip_initial_build: bool = False,
 ) -> int:
     """Serve the interactive QA dashboard until interrupted."""
-    server = create_dashboard_server(
-        artifacts_dir=artifacts_dir,
-        output_dir=output_dir,
-        host=host,
-        port=port,
-        fixtures_dir=fixtures_dir,
-        phase1_junit=phase1_junit,
-    )
+    try:
+        server = create_dashboard_server(
+            artifacts_dir=artifacts_dir,
+            output_dir=output_dir,
+            host=host,
+            port=port,
+            fixtures_dir=fixtures_dir,
+            phase1_junit=phase1_junit,
+            skip_initial_build=skip_initial_build,
+        )
+    except OSError as exc:
+        print(f"Could not start QA dashboard server on {host}:{port}: {exc}", file=sys.stderr)
+        return 1
     bound_port = server.server_address[1]
     print(f"Serving interactive QA dashboard on http://{host}:{bound_port}/", flush=True)
     try:
@@ -630,20 +883,39 @@ def serve_dashboards(
     phase1_junit: Path | None = None,
 ) -> int:
     """Serve both the Main QA Dashboard and Standalone Enquiry Lab until interrupted."""
+    if port != 0 and port == lab_port:
+        print(
+            f"Error: Main dashboard port ({port}) and Enquiry Lab port ({lab_port}) must differ.",
+            file=sys.stderr,
+        )
+        return 2
+    resolved_lab_dir = lab_output_dir or (artifacts_dir / "enquiry_lab")
+    if output_dir.resolve() == resolved_lab_dir.resolve():
+        print(
+            "Error: Main dashboard output_dir and Enquiry Lab lab_output_dir must be distinct directories.",
+            file=sys.stderr,
+        )
+        return 2
+
     shared_run_lock = threading.Lock()
     shared_render_lock = threading.Lock()
-    resolved_lab_dir = lab_output_dir or (artifacts_dir / "enquiry_lab")
 
-    main_server = create_dashboard_server(
-        artifacts_dir=artifacts_dir,
-        output_dir=output_dir,
-        host=host,
-        port=port,
-        fixtures_dir=fixtures_dir,
-        phase1_junit=phase1_junit,
-        run_lock=shared_run_lock,
-        render_lock=shared_render_lock,
-    )
+    try:
+        main_server = create_dashboard_server(
+            artifacts_dir=artifacts_dir,
+            output_dir=output_dir,
+            host=host,
+            port=port,
+            fixtures_dir=fixtures_dir,
+            phase1_junit=phase1_junit,
+            run_lock=shared_run_lock,
+            render_lock=shared_render_lock,
+            skip_initial_build=True,
+        )
+    except OSError as exc:
+        print(f"Could not start Main QA Dashboard on {host}:{port}: {exc}", file=sys.stderr)
+        return 1
+
     try:
         lab_server = create_enquiry_lab_server(
             artifacts_dir=artifacts_dir,
@@ -653,17 +925,49 @@ def serve_dashboards(
             fixtures_dir=fixtures_dir,
             run_lock=shared_run_lock,
             render_lock=shared_render_lock,
+            skip_initial_build=True,
         )
+    except OSError as exc:
+        main_server.server_close()
+        print(f"Could not start Standalone Enquiry Lab on {host}:{lab_port}: {exc}", file=sys.stderr)
+        return 1
     except Exception:
         main_server.server_close()
         raise
 
     main_port = main_server.server_address[1]
     bound_lab_port = lab_server.server_address[1]
+    display_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    main_url = f"http://{display_host}:{main_port}/"
+    lab_url = f"http://{display_host}:{bound_lab_port}/"
+
+    if isinstance(main_server.RequestHandlerClass, partial):
+        main_server.RequestHandlerClass.keywords["enquiry_lab_href"] = lab_url
+    if isinstance(lab_server.RequestHandlerClass, partial):
+        lab_server.RequestHandlerClass.keywords["main_dashboard_href"] = main_url
+
+    try:
+        dashboard.generate_dashboard(
+            artifacts_dir=artifacts_dir,
+            output_dir=output_dir,
+            phase1_junit=phase1_junit,
+            append_history=False,
+            enquiry_lab_href=lab_url,
+        )
+        generate_enquiry_lab(
+            artifacts_dir=artifacts_dir,
+            output_path=resolved_lab_dir / "enquiry_lab.html",
+            main_dashboard_href=main_url,
+        )
+    except Exception:
+        main_server.server_close()
+        lab_server.server_close()
+        raise
+
     lab_thread = threading.Thread(target=lab_server.serve_forever, daemon=True)
     lab_thread.start()
-    print(f"Serving Main QA Dashboard on http://{host}:{main_port}/", flush=True)
-    print(f"Serving Standalone Enquiry Lab on http://{host}:{bound_lab_port}/", flush=True)
+    print(f"Serving Main QA Dashboard on {main_url}", flush=True)
+    print(f"Serving Standalone Enquiry Lab on {lab_url}", flush=True)
     print("Press Ctrl+C to stop both dashboards.", flush=True)
     try:
         main_server.serve_forever()

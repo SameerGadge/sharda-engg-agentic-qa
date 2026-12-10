@@ -11,7 +11,10 @@ EXPECTED_TEL_HREF = "tel:+918975595466"
 EXPECTED_WA_HREF = "https://wa.me/918975590977"
 
 
-def test_tel_and_whatsapp_links_are_correct(home_page: Page) -> None:
+def test_tel_and_whatsapp_links_are_correct(
+    home_page: Page,
+    diagnostics: FirstPartyDiagnostics,
+) -> None:
     tel_links = home_page.locator('a[href^="tel:"]')
     tel_count = tel_links.count()
     assert tel_count >= 2, f"Expected at least 2 tel: links, found {tel_count}"
@@ -27,6 +30,7 @@ def test_tel_and_whatsapp_links_are_correct(home_page: Page) -> None:
         assert link.get_attribute("target") == "_blank"
         rel_tokens = (link.get_attribute("rel") or "").split()
         assert "noopener" in rel_tokens
+    diagnostics.assert_clean()
 
 
 def test_first_party_assets_and_zero_first_party_errors(

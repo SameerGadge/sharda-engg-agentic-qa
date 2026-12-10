@@ -5,6 +5,7 @@ from pathlib import Path
 
 from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import QAState, TestPlan
+from agentic_qa.utils import atomic_write_text
 
 PHASE1_COVERAGE_SUMMARY = """
 Phase 1 deterministic suite already covers:
@@ -71,8 +72,6 @@ def planner_node(state: QAState) -> QAState:
 
     out_dir = Path(state["output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "test_plan.json").write_text(
-        json.dumps(plan_dict, indent=2), encoding="utf-8"
-    )
-    (out_dir / "test_plan.md").write_text(_render_plan_markdown(plan), encoding="utf-8")
+    atomic_write_text(out_dir / "test_plan.json", json.dumps(plan_dict, indent=2))
+    atomic_write_text(out_dir / "test_plan.md", _render_plan_markdown(plan))
     return {"plan": plan_dict}

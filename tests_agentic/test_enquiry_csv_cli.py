@@ -226,3 +226,67 @@ def test_custom_expected_error_field_specific_aria_invalid_and_no_pydantic(
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_wave3_csv_truncated_duplicate_formula_neutralization_and_cli_errors(tmp_path: Path) -> None:
+    # M6: duplicate headers and truncated rows are rejected cleanly
+    dup_csv = tmp_path / "dup.csv"
+    dup_csv.write_text("case_id,name,Name,phone,expected_error\nc1,A,B,9876543210,\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate column"):
+        enquiry_tests.load_enquiry_csv(dup_csv)
+
+    trunc_csv = tmp_path / "trunc.csv"
+    trunc_csv.write_text("case_id,name,phone,expected_error\nc1,Ramesh Patil\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required column"):
+        enquiry_tests.load_enquiry_csv(trunc_csv)
+
+    # M6: formula payloads neutralized in exported results.csv report while raw JSON preserves exact input
+    formula_csv = tmp_path / "formula.csv"
+    enquiry_creation.write_enquiry_csv(
+        [
+            enquiry_tests.EnquiryTestCase(
+                case_id="f-1",
+                name="=CMD|'/C calc'!A0",
+                phone="+91 98765 43210",
+                expected_error=enquiry_tests.ERR_INVALID_NAME,
+            )
+        ],
+        formula_csv,
+    )
+    out_dir = tmp_path / "formula_out"
+    rc = enquiry_cli.main(["run", "--dataset", str(formula_csv), "--output-dir", str(out_dir)])
+    assert rc == 0
+    raw_json = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    assert raw_json["results"][0]["name"] == "=CMD|'/C calc'!A0"
+    with (out_dir / "results.csv").open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows[0]["name"] == "'=CMD|'/C calc'!A0"
+    assert rows[0]["phone"] == "'+91 98765 43210"
+
+    # M6/M9: CLI catches missing file / invalid slowmo / non-http scheme cleanly with exit code 2
+    assert enquiry_cli.main(["run", "--dataset", str(tmp_path / "missing.csv")]) == 2
+    assert enquiry_cli.main(["run", "--dataset", str(formula_csv), "--slowmo", "-5"]) == 2
+    assert enquiry_cli.main(
+        ["run", "--dataset", str(formula_csv), "--base-url", "file:///etc/passwd", "--allow-live-readonly"]
+    ) == 2
+
+    # M15: additional _evaluate_case_outcome failure branches
+    ok_hidden, reason_hidden = enquiry_tests._evaluate_case_outcome(
+        enquiry_tests.EnquiryTestCase("c-h", "", "9876543210", enquiry_tests.ERR_MISSING_NAME),
+        actual_error="",
+        err_visible=False,
+        name_invalid="true",
+        phone_invalid="false",
+        opened_windows=[],
+    )
+    assert not ok_hidden and "#form-error stayed hidden" in reason_hidden
+
+    ok_phone_field, reason_phone_field = enquiry_tests._evaluate_case_outcome(
+        enquiry_tests.EnquiryTestCase("c-p", "Ramesh Patil", "123", enquiry_tests.ERR_INVALID_PHONE),
+        actual_error=enquiry_tests.ERR_INVALID_PHONE,
+        err_visible=True,
+        name_invalid="true",
+        phone_invalid="false",
+        opened_windows=[],
+    )
+    assert not ok_phone_field and "aria-invalid on phone only" in reason_phone_field

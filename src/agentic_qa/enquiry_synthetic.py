@@ -30,9 +30,12 @@ from agentic_qa.model_rotation import (
     ROTATION_MODELS,
     is_failover_error,
     mark_model_rate_limited,
-    next_model,
     next_model_order,
 )
+
+
+class ModelOutputError(RuntimeError):
+    """Raised when the upstream LLM returns empty or malformed JSON output."""
 
 
 logger = logging.getLogger(__name__)
@@ -220,7 +223,7 @@ def validate_row_count(row_count: int) -> int:
         raise ValueError("row_count must be an integer between 1 and 200.")
     try:
         count = int(row_count)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("row_count must be an integer between 1 and 200.") from exc
     if count < 1 or count > MAX_ROW_COUNT:
         raise ValueError(f"row_count must be between 1 and {MAX_ROW_COUNT} (got {count}).")
@@ -235,7 +238,7 @@ def validate_temperature(temperature: float | None) -> float | None:
         raise ValueError("temperature must be a number between 0.0 and 2.0.")
     try:
         val = float(temperature)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("temperature must be a number between 0.0 and 2.0.") from exc
     if math.isnan(val) or math.isinf(val) or val < 0.0 or val > 2.0:
         raise ValueError(f"temperature must be between 0.0 and 2.0 (got {val}).")
@@ -454,11 +457,6 @@ def _get_gemini_api_key() -> str:
     return api_key.strip()
 
 
-def _resolve_model_name(model_name: str | None = None) -> str:
-    _load_dotenv_best_effort()
-    return next_model(model_name)
-
-
 def _resolve_model_order(model_name: str | None = None) -> tuple[str, ...]:
     _load_dotenv_best_effort()
     return next_model_order(model_name)
@@ -531,20 +529,28 @@ def _clamp_name_for_dom(name: str) -> str:
     if _utf16_len(name) <= 60:
         return name
     clamped = _slice_utf16(name, 60)
-    # If clamping cut inside a valid name leaving a trailing separator, trim trailing non-dot separators.
-    if _clean_name_mirror(name) and not _clean_name_mirror(clamped):
-        trimmed = clamped.rstrip(" '\u2019-")
-        while trimmed.endswith(".."):
-            trimmed = trimmed[:-1]
+    # If clamping cut inside a valid name leaving a trailing separator, trim trailing separators.
+    if _clean_name_mirror(name, check_length=False) and not _clean_name_mirror(clamped):
+        trimmed = clamped
+        while trimmed and not _clean_name_mirror(trimmed):
+            prev = trimmed
+            trimmed = trimmed.rstrip(" '\u2019-\t\xa0")
+            if trimmed.endswith(".."):
+                trimmed = trimmed[:-1]
+            elif trimmed.endswith(".") and (len(trimmed) < 2 or not _is_lm(trimmed[-2])):
+                trimmed = trimmed[:-1]
+            if trimmed == prev:
+                break
+        trimmed = trimmed.rstrip(" '\u2019-\t\xa0")
         if _clean_name_mirror(trimmed):
             return trimmed
     return clamped
 
 
-def _clean_name_mirror(raw: str) -> str:
+def _clean_name_mirror(raw: str, *, check_length: bool = True) -> str:
     """Python mirror of cleanName() in fixtures/script.js."""
     name = _js_collapse_ws_and_trim(raw)
-    if not name or _utf16_len(name) > 60:
+    if not name or (check_length and _utf16_len(name) > 60):
         return ""
     body = name[:-1] if name.endswith(".") else name
     if not body or not _is_lm(body[0]) or not _is_lm(body[-1]):
@@ -687,11 +693,14 @@ def _parse_generated_cases(
 ) -> list[EnquiryTestCase]:
     cleaned_json = _strip_json_fences(raw_json_text)
     if not cleaned_json:
-        raise ValueError("Model returned an empty response instead of JSON cases.")
-    payload = json.loads(cleaned_json)
+        raise ModelOutputError("Model returned an empty response instead of JSON cases.")
+    try:
+        payload = json.loads(cleaned_json)
+    except json.JSONDecodeError as exc:
+        raise ModelOutputError(f"Model returned invalid JSON: {exc}") from exc
     raw_cases = payload.get("cases") if isinstance(payload, dict) else payload
     if not isinstance(raw_cases, list) or not raw_cases:
-        raise ValueError("Model JSON did not contain a non-empty 'cases' list.")
+        raise ModelOutputError("Model JSON did not contain a non-empty 'cases' list.")
 
     cases: list[EnquiryTestCase] = []
     seen_ids: set[str] = set()
@@ -759,31 +768,94 @@ def call_synthetic_model(
     if validated_temp is not None:
         base_kwargs["generation_config"] = {"temperature": validated_temp}
 
+    from agentic_qa.model_rotation import is_model_cooling_down
+
     interaction = None
     resolved_model = model_order[0]
+    tried: set[str] = set()
     skipped_same_bucket: set[str] = set()
-    max_attempts = max(3, len(model_order))
-    for attempt in range(max_attempts):
-        candidate_model = model_order[attempt % len(model_order)]
-        if attempt > 0 and candidate_model in skipped_same_bucket:
-            if any(m not in skipped_same_bucket for m in model_order):
-                continue
-        request_kwargs = {**base_kwargs, "model": candidate_model}
-        try:
-            interaction = client.interactions.create(**request_kwargs)
-            resolved_model = candidate_model
-            break
-        except Exception as exc:
-            if is_failover_error(exc):
-                _delay, affected = mark_model_rate_limited(candidate_model, exc)
-                skipped_same_bucket.update(affected)
-                has_more = attempt < max_attempts - 1
-                if has_more and (len(model_order) == 1 or any(m not in skipped_same_bucket for m in model_order)):
-                    if len(model_order) == 1:
+    last_exc: Exception | None = None
+
+    # Try each candidate model once (skipping shared-bucket & cooling-down models while healthy ones remain),
+    # with bounded transient retries only when a single model hits a short non-quota transient error.
+    single_model_attempts = 3 if len(model_order) == 1 else 1
+    if len(model_order) == 1:
+        candidate_model = model_order[0]
+        for attempt in range(single_model_attempts):
+            request_kwargs = {**base_kwargs, "model": candidate_model}
+            try:
+                interaction = client.interactions.create(**request_kwargs)
+                status_val = str(getattr(interaction, "status", "") or "").lower()
+                if status_val == "failed":
+                    errors_val = getattr(interaction, "errors", None) or "interaction status=failed"
+                    raise RuntimeError(f"Gemini interaction failed: {errors_val}")
+                resolved_model = candidate_model
+                break
+            except Exception as exc:
+                last_exc = exc
+                if is_failover_error(exc):
+                    delay_sec, _affected = mark_model_rate_limited(candidate_model, exc)
+                    if delay_sec <= 10.0 and attempt < single_model_attempts - 1:
                         time.sleep(2 * (attempt + 1))
+                        continue
+                raise
+    else:
+        for idx, candidate_model in enumerate(model_order):
+            if candidate_model in tried or candidate_model in skipped_same_bucket:
+                continue
+            if idx > 0 and is_model_cooling_down(candidate_model):
+                remaining = [
+                    m for m in model_order[idx + 1 :] if m not in tried and m not in skipped_same_bucket
+                ]
+                if any(not is_model_cooling_down(m) for m in remaining):
                     continue
-            raise
+            tried.add(candidate_model)
+            request_kwargs = {**base_kwargs, "model": candidate_model}
+            try:
+                interaction = client.interactions.create(**request_kwargs)
+                status_val = str(getattr(interaction, "status", "") or "").lower()
+                if status_val == "failed":
+                    errors_val = getattr(interaction, "errors", None) or "interaction status=failed"
+                    raise RuntimeError(f"Gemini interaction failed: {errors_val}")
+                resolved_model = candidate_model
+                break
+            except Exception as exc:
+                last_exc = exc
+                if not is_failover_error(exc):
+                    raise
+                delay_sec, affected = mark_model_rate_limited(candidate_model, exc)
+                skipped_same_bucket.update(affected)
+                next_model_cand = next(
+                    (
+                        m
+                        for m in model_order[idx + 1 :]
+                        if m not in tried and m not in skipped_same_bucket and not is_model_cooling_down(m)
+                    ),
+                    None,
+                )
+                if next_model_cand is None:
+                    next_model_cand = next(
+                        (
+                            m
+                            for m in model_order[idx + 1 :]
+                            if m not in tried and m not in skipped_same_bucket
+                        ),
+                        None,
+                    )
+                if next_model_cand is not None:
+                    cooldown_note = f" (cooldown ~{int(delay_sec)}s)" if delay_sec > 0 else ""
+                    logger.warning(
+                        "[enquiry_synthetic] Model '%s' failed%s; failing over to '%s'.",
+                        candidate_model,
+                        cooldown_note,
+                        next_model_cand,
+                    )
+                    continue
+                raise
+
     if interaction is None:
+        if last_exc is not None:
+            raise last_exc
         raise RuntimeError("Synthetic model call failed without returning an interaction response.")
     raw_text = str(getattr(interaction, "output_text", "") or "")
     usage = getattr(interaction, "usage", None)
@@ -862,7 +934,8 @@ def generate_synthetic_cases(
                     "indic_languages": languages,
                     "edge_cases": categories,
                     "model": resolved_model,
-                    "extra_instructions": str(extra_instructions or "").strip(),
+                    "temperature": validated_temp,
+                    "extra_instructions": str(extra_instructions or "").strip()[:500],
                     "dataset": resolved_dataset,
                 },
                 "results": {

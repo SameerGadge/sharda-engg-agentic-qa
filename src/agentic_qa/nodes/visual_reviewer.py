@@ -9,6 +9,7 @@ from playwright.sync_api import sync_playwright
 
 from agentic_qa.llm import build_gemini_llm
 from agentic_qa.models import QAState, VisualReviewReport
+from agentic_qa.utils import atomic_write_text
 from agentic_qa.utils import scroll_and_wait_for_images
 
 VISUAL_REVIEW_PROMPT = """You are a senior UI/UX & QA visual reviewer inspecting screenshots of a precision metal machining workshop website (Sharda Engineering Works, Nagpur).
@@ -131,10 +132,6 @@ def visual_reviewer_node(state: QAState) -> QAState:
     report.screenshots = [str(path) for _, path in captured]
 
     report_dict = report.model_dump()
-    (out_dir / "visual_review.json").write_text(
-        json.dumps(report_dict, indent=2), encoding="utf-8"
-    )
-    (out_dir / "visual_review.md").write_text(
-        _render_visual_markdown(report), encoding="utf-8"
-    )
+    atomic_write_text(out_dir / "visual_review.json", json.dumps(report_dict, indent=2))
+    atomic_write_text(out_dir / "visual_review.md", _render_visual_markdown(report))
     return {"visual_review": report_dict}

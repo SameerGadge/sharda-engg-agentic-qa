@@ -195,7 +195,11 @@ def run_pipeline(
 ) -> list[StageResult]:
     """Execute *stages* sequentially, ensuring output directories exist."""
     active_runner = runner or _default_runner
-    (Path(artifacts_dir) / "phase1").mkdir(parents=True, exist_ok=True)
+    phase1_dir = Path(artifacts_dir) / "phase1"
+    phase1_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any stale Phase 1 JUnit XML before starting so crashes never feed old results to the dashboard.
+    if any("Phase 1" in s.name for s in stages):
+        (phase1_dir / "junit.xml").unlink(missing_ok=True)
     results: list[StageResult] = []
     total = len(stages)
 

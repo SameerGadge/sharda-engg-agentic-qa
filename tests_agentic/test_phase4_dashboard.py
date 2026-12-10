@@ -842,3 +842,200 @@ def test_dashboard_cli_defaults_to_dual_dashboards_and_static_only(tmp_path: Pat
     assert rc_srv == 0
     assert lab_status == [{"interactive": True}]
     assert (tmp_path / "enquiry_lab" / "enquiry_lab.html").is_file()
+    # H3: Dual-dashboard mode wires cross-port links between Main QA Dashboard and Enquiry Lab
+    main_html = (out_dir / "index.html").read_text(encoding="utf-8")
+    lab_html = (tmp_path / "enquiry_lab" / "enquiry_lab.html").read_text(encoding="utf-8")
+    assert f"http://127.0.0.1:{lab_server_holder[0].server_address[1]}/" in main_html
+    assert "Main QA Dashboard" in lab_html
+
+
+def test_wave1_server_security_headers_host_check_dotfiles_and_generation_params(tmp_path: Path) -> None:
+    import http.client
+    import threading
+    from agentic_qa.dashboard_server import create_dashboard_server
+    from agentic_qa.enquiry_dashboard import _format_params_html
+
+    artifacts_root = _write_sample_artifacts(tmp_path / "artifacts")
+    out_dir = tmp_path / "dashboard"
+    server = create_dashboard_server(
+        artifacts_dir=artifacts_root,
+        output_dir=out_dir,
+        port=0,
+        fixtures_dir=Path("fixtures"),
+    )
+    (out_dir / ".secret").write_text("hidden", encoding="utf-8")
+    (out_dir / "sub").mkdir(exist_ok=True)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # H1: Security headers present on GET/HEAD, dotfiles & directories return 404
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/enquiry/status", headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 200
+        assert resp.getheader("X-Frame-Options") == "DENY"
+        assert resp.getheader("X-Content-Type-Options") == "nosniff"
+        assert "frame-ancestors 'none'" in (resp.getheader("Content-Security-Policy") or "")
+
+        conn.request("HEAD", "/index.html", headers={"Host": f"127.0.0.1:{port}"})
+        hresp = conn.getresponse()
+        hresp.read()
+        assert hresp.status == 200
+
+        for blocked_path in ("/.secret", "/sub", "/sub/"):
+            conn.request("GET", blocked_path, headers={"Host": f"127.0.0.1:{port}"})
+            bresp = conn.getresponse()
+            bresp.read()
+            assert bresp.status == 404, blocked_path
+
+        # H1: Disallowed Host header rejected on GET (DNS rebinding protection)
+        conn.request("GET", "/api/enquiry/status", headers={"Host": "evil.example:8000"})
+        eresp = conn.getresponse()
+        eresp.read()
+        assert eresp.status == 403
+
+        # H1: Sec-Fetch-Site: cross-site rejected on POST
+        body = json.dumps({"csv_text": "case_id,name,phone,expected_error\nc1,Ram,9876543210,\n"}).encode("utf-8")
+        conn.request(
+            "POST",
+            "/api/enquiry/run",
+            body=body,
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        cs_resp = conn.getresponse()
+        cs_resp.read()
+        assert cs_resp.status == 400
+
+        # H2: Non-list generation_params.indic_languages rejected with 400 (does not brick Enquiry Lab)
+        bad_gen = json.dumps(
+            {
+                "csv_text": "case_id,name,phone,expected_error\nc1,Ram,9876543210,\n",
+                "generation_params": {"indic_languages": 123},
+            }
+        ).encode("utf-8")
+        conn.request(
+            "POST",
+            "/api/enquiry/run",
+            body=bad_gen,
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(bad_gen)),
+            },
+        )
+        gp_resp = conn.getresponse()
+        gp_resp.read()
+        assert gp_resp.status == 400
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    # H2 defense-in-depth: _format_params_html handles malformed history entries gracefully
+    rendered = _format_params_html("test", {"indic_languages": 123, "edge_cases": "oops"})
+    assert "123" in rendered
+
+
+def test_wave3_dashboard_corrupt_artifacts_infinity_502_row_cap_and_port_collision(
+    tmp_path: Path,
+) -> None:
+    import io
+    import threading
+    from unittest.mock import patch
+    from agentic_qa.dashboard_server import (
+        MAX_INTERACTIVE_CSV_ROWS,
+        _DashboardRequestHandler,
+        _safe_csv_filename,
+        serve_dashboards,
+    )
+    from agentic_qa.enquiry_dashboard import render_enquiry_lab_html
+    from agentic_qa.enquiry_synthetic import ModelOutputError
+
+    # M4: nested axe-core list targets, explicit null totals, non-numeric _pct, non-dict history
+    artifacts_root = _write_sample_artifacts(tmp_path / "artifacts")
+    (artifacts_root / "phase2b" / "a11y_report.json").write_text(
+        json.dumps(
+            {
+                "violations": [
+                    {
+                        "id": "color-contrast",
+                        "impact": "serious",
+                        "help": "contrast",
+                        "nodes_count": 1,
+                        "targets": [["iframe", ".btn"]],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (artifacts_root / "enquiry_tests").mkdir(parents=True, exist_ok=True)
+    (artifacts_root / "enquiry_tests" / "results.json").write_text(
+        json.dumps({"total": None, "passed": None, "failed": None, "results": []}),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "dash_resilient"
+    html_path = dashboard.generate_dashboard(artifacts_root, out_dir)
+    html_txt = html_path.read_text(encoding="utf-8")
+    assert "iframe &gt; .btn" in html_txt
+    assert dashboard._pct("bad") == "n/a"
+
+    # L3: unsafe javascript: href rejected in enquiry_dashboard
+    lab_html = render_enquiry_lab_html(
+        {"generated_at": "2026-12-10 10:00 IST", "enquiry_tests": {"total": None, "passed": None, "results": []}},
+        main_dashboard_href="javascript:alert(1)",
+    )
+    assert "javascript:alert(1)" not in lab_html
+
+    # M3: long filename capped, JSON Infinity rejected (400), ModelOutputError -> 502, >500 rows -> 400
+    assert len(_safe_csv_filename("a" * 400 + ".csv")) <= 125
+
+    handler = _DashboardRequestHandler.__new__(_DashboardRequestHandler)
+    handler.artifacts_dir = artifacts_root
+    handler.output_dir = out_dir
+    handler.fixtures_dir = Path("fixtures")
+    handler.phase1_junit = None
+    handler.run_lock = threading.Lock()
+    handler.render_lock = threading.Lock()
+    sent: list[tuple[int, dict]] = []
+    handler._send_json = lambda payload, status=200: sent.append((int(status), payload))
+
+    inf_body = b'{"row_count": Infinity}'
+    handler.headers = {"Content-Type": "application/json", "Content-Length": str(len(inf_body))}
+    handler.rfile = io.BytesIO(inf_body)
+    handler._handle_prompt()
+    assert sent[-1][0] == 400
+
+    ok_gen = json.dumps({"row_count": 5}).encode("utf-8")
+    handler.headers = {"Content-Type": "application/json", "Content-Length": str(len(ok_gen))}
+    handler.rfile = io.BytesIO(ok_gen)
+    with patch("agentic_qa.enquiry_synthetic.generate_synthetic_cases", side_effect=ModelOutputError("empty")):
+        handler._handle_generate()
+    assert sent[-1][0] == 502
+
+    big_csv = "case_id,name,phone,expected_error\n" + "".join(
+        f"c-{i},Ramesh Patil,9876543210,\n" for i in range(MAX_INTERACTIVE_CSV_ROWS + 2)
+    )
+    big_body = json.dumps({"csv_text": big_csv, "target": "fixtures"}).encode("utf-8")
+    handler.headers = {"Content-Type": "application/json", "Content-Length": str(len(big_body))}
+    handler.rfile = io.BytesIO(big_body)
+    handler._handle_run()
+    assert sent[-1][0] == 400 and "capped at" in sent[-1][1]["error"]
+
+    # M3: port collision / same output dir returns clean exit code 2 (no raw exception)
+    assert serve_dashboards(artifacts_dir=artifacts_root, output_dir=out_dir, port=8000, lab_port=8000) == 2
+    assert serve_dashboards(
+        artifacts_dir=artifacts_root,
+        output_dir=out_dir,
+        lab_output_dir=out_dir,
+        port=0,
+        lab_port=0,
+    ) == 2

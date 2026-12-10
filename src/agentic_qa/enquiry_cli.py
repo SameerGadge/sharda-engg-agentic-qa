@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+import csv
 from pathlib import Path
 import sys
+from urllib.parse import urlparse
 
 from agentic_qa.enquiry_creation import write_template_csv
 from agentic_qa.enquiry_tests import run_enquiry_csv
@@ -107,6 +109,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "run":
+        if args.slowmo < 0:
+            print("--slowmo must be >= 0.", file=sys.stderr)
+            return 2
         if args.live and args.target == "fixtures":
             print("Cannot combine --live with --target fixtures.", file=sys.stderr)
             return 2
@@ -115,6 +120,15 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         resolved_target = "live" if args.live else (args.target or "fixtures")
+
+        if args.base_url:
+            parsed_base = urlparse(args.base_url)
+            if parsed_base.scheme.lower() not in {"http", "https"} or not parsed_base.hostname:
+                print(
+                    f"Invalid --base-url {args.base_url!r}: must be an http:// or https:// URL with a hostname.",
+                    file=sys.stderr,
+                )
+                return 2
 
         if args.base_url and not _is_local_url(args.base_url) and not args.allow_live_readonly:
             print(
@@ -132,15 +146,19 @@ def main(argv: list[str] | None = None) -> int:
             url_ctx = serve_fixtures(args.fixtures)
 
         target_mode = "custom" if args.base_url else resolved_target
-        with url_ctx as target_url:
-            payload = run_enquiry_csv(
-                args.dataset,
-                target_url,
-                output_dir=args.output_dir,
-                headed=args.headed,
-                slow_mo=args.slowmo,
-                run_params={"target_mode": target_mode},
-            )
+        try:
+            with url_ctx as target_url:
+                payload = run_enquiry_csv(
+                    args.dataset,
+                    target_url,
+                    output_dir=args.output_dir,
+                    headed=args.headed,
+                    slow_mo=args.slowmo,
+                    run_params={"target_mode": target_mode},
+                )
+        except (FileNotFoundError, ValueError, UnicodeDecodeError, csv.Error) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
         out_dir = Path(args.output_dir)
         print(

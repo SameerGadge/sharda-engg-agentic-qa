@@ -12,8 +12,6 @@ import time
 from typing import Any, Iterator
 import uuid
 
-from playwright.sync_api import sync_playwright
-
 from agentic_qa.utils import IST, atomic_write_text
 
 try:
@@ -122,50 +120,74 @@ def load_enquiry_csv(csv_path: str | Path) -> list[EnquiryTestCase]:
     if not path.is_file():
         raise FileNotFoundError(f"CSV dataset not found: {path}")
 
-    with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
-        if not reader.fieldnames:
-            raise ValueError(f"CSV dataset is empty or missing a header row: {path}")
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            if not reader.fieldnames:
+                raise ValueError(f"CSV dataset is empty or missing a header row: {path}")
 
-        header_map = {_normalize_header(col): col for col in reader.fieldnames if col}
-        missing = [col for col in CSV_COLUMNS if col not in header_map]
-        if missing:
-            raise ValueError(
-                f"CSV dataset {path} is missing required column(s): {', '.join(missing)}. "
-                f"Expected columns: {', '.join(CSV_COLUMNS)}"
-            )
-
-        cases: list[EnquiryTestCase] = []
-        for row_idx, raw_row in enumerate(reader, start=2):
-            extra_cols = raw_row.get(None)
-            if extra_cols:
-                case_hint = (raw_row.get(header_map["case_id"]) or "").strip() or f"row-{row_idx - 1}"
-                raise ValueError(
-                    f"Row {row_idx} ({case_hint}) in {path} has extra unquoted comma(s): {extra_cols!r}. "
-                    "Wrap fields containing commas (such as expected_error messages) in double quotes."
-                )
-            case_id = (raw_row.get(header_map["case_id"]) or "").strip()
-            name = raw_row.get(header_map["name"]) or ""
-            phone = raw_row.get(header_map["phone"]) or ""
-            expected_error = (raw_row.get(header_map["expected_error"]) or "").strip()
-
-            if not case_id and not name and not phone and not expected_error:
-                continue
-
-            if not case_id:
-                case_id = f"row-{row_idx - 1}"
-
-            try:
-                cases.append(
-                    EnquiryTestCase(
-                        case_id=case_id,
-                        name=name,
-                        phone=phone,
-                        expected_error=expected_error,
+            header_map: dict[str, str] = {}
+            for col in reader.fieldnames:
+                if not col:
+                    continue
+                norm = _normalize_header(col)
+                if norm in header_map:
+                    raise ValueError(
+                        f"CSV dataset {path} contains duplicate column '{norm}' ({header_map[norm]!r} and {col!r})."
                     )
+                header_map[norm] = col
+
+            missing = [col for col in CSV_COLUMNS if col not in header_map]
+            if missing:
+                raise ValueError(
+                    f"CSV dataset {path} is missing required column(s): {', '.join(missing)}. "
+                    f"Expected columns: {', '.join(CSV_COLUMNS)}"
                 )
-            except Exception as exc:
-                raise ValueError(f"Invalid row {row_idx} ({case_id}) in {path}: {exc}") from exc
+
+            cases: list[EnquiryTestCase] = []
+            for row_idx, raw_row in enumerate(reader, start=2):
+                extra_cols = raw_row.get(None)
+                if extra_cols:
+                    case_hint = (raw_row.get(header_map["case_id"]) or "").strip() or f"row-{row_idx - 1}"
+                    raise ValueError(
+                        f"Row {row_idx} ({case_hint}) in {path} has extra unquoted comma(s): {extra_cols!r}. "
+                        "Wrap fields containing commas (such as expected_error messages) in double quotes."
+                    )
+                raw_vals = [raw_row.get(header_map[c]) for c in CSV_COLUMNS]
+                if all(v is None or not str(v).strip() for v in raw_vals):
+                    continue
+                if any(v is None for v in raw_vals):
+                    case_hint = (raw_row.get(header_map["case_id"]) or "").strip() or f"row-{row_idx - 1}"
+                    raise ValueError(
+                        f"Row {row_idx} ({case_hint}) in {path} is missing required column value(s) "
+                        "(truncated row or unclosed quote)."
+                    )
+                case_id = (raw_row.get(header_map["case_id"]) or "").strip()
+                name = raw_row.get(header_map["name"]) or ""
+                phone = raw_row.get(header_map["phone"]) or ""
+                expected_error = (raw_row.get(header_map["expected_error"]) or "").strip()
+
+                if not case_id and not name and not phone and not expected_error:
+                    continue
+
+                if not case_id:
+                    case_id = f"row-{row_idx - 1}"
+
+                try:
+                    cases.append(
+                        EnquiryTestCase(
+                            case_id=case_id,
+                            name=name,
+                            phone=phone,
+                            expected_error=expected_error,
+                        )
+                    )
+                except Exception as exc:
+                    raise ValueError(f"Invalid row {row_idx} ({case_id}) in {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"CSV dataset {path} must be valid UTF-8 text: {exc}") from exc
+    except csv.Error as exc:
+        raise ValueError(f"Malformed CSV in {path}: {exc}") from exc
 
     if not cases:
         raise ValueError(f"CSV dataset {path} contains no test rows.")
@@ -243,6 +265,7 @@ def run_enquiry_csv(
 
     t0 = time.monotonic()
     results: list[dict[str, Any]] = []
+    from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=not headed, slow_mo=slow_mo)
@@ -336,10 +359,23 @@ def run_enquiry_csv(
         "phone_aria_invalid",
         "failure_reason",
     ]
+    def _neutralize_formula_cell(val: Any) -> Any:
+        if not isinstance(val, str):
+            return val
+        stripped = val.lstrip(" \t\r\n")
+        if stripped and stripped[0] in ("=", "+", "-", "@"):
+            return "'" + val
+        if val and val[0] in ("\t", "\r"):
+            return "'" + val
+        return val
+
     csv_buf = io.StringIO()
     writer = csv.DictWriter(csv_buf, fieldnames=result_cols, lineterminator="\n")
     writer.writeheader()
-    writer.writerows(results)
+    writer.writerows(
+        {col: _neutralize_formula_cell(row.get(col, "")) for col in result_cols}
+        for row in results
+    )
     _atomic_write_text(out_dir / "results.csv", csv_buf.getvalue())
 
     if record_history:
